@@ -1,0 +1,17 @@
+﻿✔ single non-exact candidate never falls through to firm fetch (2.6651ms)
+✔ former-name hit becomes pending human rename mapping (1.8138ms)
+✔ same-name multiple keyNo candidates are ambiguous (2.8284ms)
+✔ unique exact full-name + keyNo binds and missing counts stay null (1.4415ms)
+✔ 21 rows fail before any fetch (0.9583ms)
+✔ exactly 20 rows are accepted without silently slicing (2.2422ms)
+✔ state drift stops the whole batch after saving evidence (0.8941ms)
+✔ firm-page name drift is rename review, not blind data binding (0.7896ms)
+✔ banner handles 9999+亿 and unrendered is null (5.3963ms)
+ℹ tests 9
+ℹ suites 0
+ℹ pass 9
+ℹ fail 0
+ℹ cancelled 0
+ℹ skipped 0
+ℹ todo 0
+ℹ duration_ms 160.4256

@@ -1,0 +1,25 @@
+# ---- 运行产物与本地状态（不进版本库）----
+runs/
+state/
+logs/
+reports/
+dry-run/
+
+# ---- Python ----
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+
+# ---- 临时文件 ----
+.tmp/
+*.tmp
+tmpout.json
+
+# ---- 本地凭据 / 环境变量（永不入库）----
+.credentials.yaml
+credentials*
+.env
+.env.*
+*.pem
+*.key

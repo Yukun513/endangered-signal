@@ -1,0 +1,371 @@
+{
+  "ok": true,
+  "identity": "bot",
+  "data": {
+    "fields": [
+      {
+        "default_value": null,
+        "id": "fldyqV5WOV",
+        "name": "信号日期",
+        "style": {
+          "format": "yyyy/MM/dd"
+        },
+        "type": "datetime"
+      },
+      {
+        "default_value": null,
+        "id": "fld3JIg21g",
+        "name": "信号明细",
+        "style": {
+          "type": "plain"
+        },
+        "type": "text"
+      },
+      {
+        "default_value": null,
+        "id": "fldHDT73cd",
+        "name": "历史备注",
+        "style": {
+          "type": "plain"
+        },
+        "type": "text"
+      },
+      {
+        "default_value": null,
+        "id": "fldkTRQclT",
+        "multiple": false,
+        "name": "AI建议",
+        "options": [
+          {
+            "hue": "Red",
+            "lightness": "Light",
+            "name": "建议触达"
+          },
+          {
+            "hue": "Yellow",
+            "lightness": "Light",
+            "name": "建议观察"
+          },
+          {
+            "hue": "Gray",
+            "lightness": "Light",
+            "name": "建议放弃"
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "default_value": null,
+        "id": "fldrPsPAA3",
+        "multiple": false,
+        "name": "存续状态",
+        "options": [
+          {
+            "hue": "Orange",
+            "lightness": "Lighter",
+            "name": "存续"
+          },
+          {
+            "hue": "Yellow",
+            "lightness": "Lighter",
+            "name": "在业"
+          },
+          {
+            "hue": "Lime",
+            "lightness": "Lighter",
+            "name": "吊销"
+          },
+          {
+            "hue": "Orange",
+            "lightness": "Lighter",
+            "name": "注销"
+          },
+          {
+            "hue": "Yellow",
+            "lightness": "Lighter",
+            "name": "迁出"
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "default_value": null,
+        "id": "fldpM3GRxn",
+        "name": "AI详细建议和原因",
+        "style": {
+          "type": "plain"
+        },
+        "type": "text"
+      },
+      {
+        "default_value": null,
+        "id": "fldgDFfiTY",
+        "name": "债务人",
+        "style": {
+          "type": "plain"
+        },
+        "type": "text"
+      },
+      {
+        "default_value": null,
+        "id": "fldPqB8aTm",
+        "name": "案号",
+        "style": {
+          "type": "plain"
+        },
+        "type": "text"
+      },
+      {
+        "default_value": null,
+        "id": "fldohzdQ5N",
+        "multiple": false,
+        "name": "AI建议原因",
+        "options": [
+          {
+            "hue": "Red",
+            "lightness": "Light",
+            "name": "受理前窗口期"
+          },
+          {
+            "hue": "Yellow",
+            "lightness": "Light",
+            "name": "申请被驳回但风险未消除"
+          },
+          {
+            "hue": "Orange",
+            "lightness": "Light",
+            "name": "程序已启动(管理人将指定)"
+          },
+          {
+            "hue": "Gray",
+            "lightness": "Light",
+            "name": "不予受理且无后续窗口"
+          },
+          {
+            "hue": "Gray",
+            "lightness": "Light",
+            "name": "移送管辖待受移法院处理"
+          },
+          {
+            "hue": "Green",
+            "lightness": "Light",
+            "name": "2023年历史预重整(已推进中)"
+          },
+          {
+            "hue": "Gray",
+            "lightness": "Lighter",
+            "name": "非信号：仅为更正裁定"
+          },
+          {
+            "hue": "Blue",
+            "lightness": "Light",
+            "name": "商票披露违约(申请前窗口)"
+          },
+          {
+            "hue": "Purple",
+            "lightness": "Light",
+            "name": "集团母体重风险(申请前窗口)"
+          },
+          {
+            "hue": "Purple",
+            "lightness": "Lighter",
+            "name": "集团成员待核"
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "default_value": null,
+        "id": "fldT7N1e1p",
+        "name": "查核日期",
+        "style": {
+          "type": "plain"
+        },
+        "type": "text"
+      },
+      {
+        "default_value": null,
+        "id": "fldXQJFHOt",
+        "name": "债务人 副本",
+        "style": {
+          "type": "plain"
+        },
+        "type": "text"
+      },
+      {
+        "default_value": null,
+        "id": "fldB37V9vg",
+        "name": "预估价值(亿)",
+        "style": {
+          "percentage": false,
+          "precision": 2,
+          "thousands_separator": false,
+          "type": "plain"
+        },
+        "type": "number"
+      },
+      {
+        "default_value": null,
+        "id": "fldulPsTlm",
+        "name": "司法标签",
+        "style": {
+          "type": "plain"
+        },
+        "type": "text"
+      },
+      {
+        "default_value": null,
+        "id": "fldaV0D5LQ",
+        "name": "综合分",
+        "style": {
+          "percentage": false,
+          "precision": 1,
+          "thousands_separator": false,
+          "type": "plain"
+        },
+        "type": "number"
+      },
+      {
+        "default_value": null,
+        "id": "fldcq3DMDG",
+        "multiple": false,
+        "name": "价值档",
+        "options": [
+          {
+            "hue": "Red",
+            "lightness": "Light",
+            "name": "T1(≥10亿)x2.0"
+          },
+          {
+            "hue": "Orange",
+            "lightness": "Light",
+            "name": "T2(3~10亿)x1.6"
+          },
+          {
+            "hue": "Yellow",
+            "lightness": "Light",
+            "name": "T3(1~3亿)x1.3"
+          },
+          {
+            "hue": "Green",
+            "lightness": "Light",
+            "name": "T4(0.3~1亿)x1.0"
+          },
+          {
+            "hue": "Gray",
+            "lightness": "Lighter",
+            "name": "T5(\u003c0.3亿)x0.5"
+          },
+          {
+            "hue": "Gray",
+            "lightness": "Light",
+            "name": "待评x1.0"
+          },
+          {
+            "hue": "Turquoise",
+            "lightness": "Lighter",
+            "name": "T3x1.3"
+          },
+          {
+            "hue": "Turquoise",
+            "lightness": "Lighter",
+            "name": "T1x2.0"
+          },
+          {
+            "hue": "Purple",
+            "lightness": "Lighter",
+            "name": "T2x1.6"
+          },
+          {
+            "hue": "Wathet",
+            "lightness": "Lighter",
+            "name": "T4x1.0"
+          },
+          {
+            "hue": "Green",
+            "lightness": "Lighter",
+            "name": "T5x0.5"
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "default_value": null,
+        "id": "fldkyroKFf",
+        "multiple": false,
+        "name": "窗口状态",
+        "options": [
+          {
+            "hue": "Green",
+            "lightness": "Light",
+            "name": "可触达"
+          },
+          {
+            "hue": "Yellow",
+            "lightness": "Light",
+            "name": "疑似关闭"
+          },
+          {
+            "hue": "Gray",
+            "lightness": "Lighter",
+            "name": "已关闭"
+          },
+          {
+            "hue": "Orange",
+            "lightness": "Light",
+            "name": "待核实"
+          }
+        ],
+        "type": "select"
+      },
+      {
+        "default_value": null,
+        "id": "fldswse7ea",
+        "name": "信号源",
+        "style": {
+          "type": "plain"
+        },
+        "type": "text"
+      },
+      {
+        "default_value": null,
+        "id": "fldzRDnTaQ",
+        "name": "集团归属",
+        "style": {
+          "type": "plain"
+        },
+        "type": "text"
+      },
+      {
+        "default_value": null,
+        "id": "fldIOBufKS",
+        "name": "财产线索数",
+        "style": {
+          "percentage": false,
+          "precision": 0,
+          "thousands_separator": false,
+          "type": "plain"
+        },
+        "type": "number"
+      },
+      {
+        "default_value": null,
+        "id": "flduFOJwKr",
+        "name": "跟进记录",
+        "style": {
+          "type": "plain"
+        },
+        "type": "text"
+      }
+    ],
+    "total": 20
+  },
+  "_notice": {
+    "update": {
+      "command": "lark-cli update",
+      "current": "1.0.78",
+      "latest": "1.0.100",
+      "message": "lark-cli 1.0.100 available, current 1.0.78, run: lark-cli update"
+    }
+  }
+}

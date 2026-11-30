@@ -1,0 +1,16 @@
+{
+  "ok": true,
+  "unit_tests": 28,
+  "reference_revision": 37,
+  "synthetic": {
+    "records": 11,
+    "candidates": 5
+  },
+  "legacy": {
+    "records": 380,
+    "candidates": 7,
+    "observations": 4
+  },
+  "state_writes": false,
+  "online_operations_performed": false
+}
