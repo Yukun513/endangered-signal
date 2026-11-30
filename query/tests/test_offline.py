@@ -15,7 +15,11 @@ import types
 import unittest
 
 ROOT = Path(__file__).resolve().parents[1]
-sys.path.insert(0, str(ROOT / "scripts"))
+# 兼容两种布局：技能包（<pkg>/scripts/spool）与仓库（query/spool）
+_CODE_ROOT = next(
+    (p for p in (ROOT / "scripts", ROOT) if (p / "spool").is_dir()), ROOT / "scripts"
+)
+sys.path.insert(0, str(_CODE_ROOT))
 FIX = ROOT / "tests" / "fixtures"
 TMP = ROOT / "tests" / ".tmp"
 

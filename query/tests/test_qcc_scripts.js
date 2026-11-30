@@ -5,8 +5,12 @@ const path = require('node:path');
 const vm = require('node:vm');
 
 const ROOT = path.resolve(__dirname, '..');
-const batchSource = fs.readFileSync(path.join(ROOT, 'scripts', 'qcc_batch3_v2.js'), 'utf8');
-const bannerSource = fs.readFileSync(path.join(ROOT, 'scripts', 'qcc_banner.js'), 'utf8');
+// 兼容两种布局：技能包（<pkg>/scripts/*.js）与仓库（query/*.js）
+const CODE_ROOT = fs.existsSync(path.join(ROOT, 'scripts', 'qcc_batch3_v2.js'))
+  ? path.join(ROOT, 'scripts')
+  : ROOT;
+const batchSource = fs.readFileSync(path.join(CODE_ROOT, 'qcc_batch3_v2.js'), 'utf8');
+const bannerSource = fs.readFileSync(path.join(CODE_ROOT, 'qcc_banner.js'), 'utf8');
 
 function htmlState(state) {
   return '<html><script>window.__INITIAL_STATE__=' + JSON.stringify(state) + ';</script></html>';
