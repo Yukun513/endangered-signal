@@ -23,3 +23,7 @@ credentials*
 .env.*
 *.pem
 *.key
+
+# ---- 测试证据产物（每次跑测试自动重新生成，不入库）----
+query/tests/evidence/
+weekly/tests/evidence/
