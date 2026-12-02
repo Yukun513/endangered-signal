@@ -1,0 +1,31 @@
+# 濒危企业信号 · 离线测试流水线
+# 说明：本仓库测试全部离线、零第三方依赖（weekly_local.py 仅标准库；
+# query/tests 只依赖 spool/* 与标准库），因此无需 pip install。
+# Runner：az15 = Ubuntu 22.04 + Python 3.10；macmini = macOS，跑 node 测试。
+
+stages: [test]
+
+variables:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  GIT_DEPTH: "1"
+
+test:query:
+  stage: test
+  tags: [az15]
+  script:
+    - python3 -X utf8 -m unittest discover -s query/tests -p 'test_offline.py'
+
+test:weekly:
+  stage: test
+  tags: [az15]
+  script:
+    - python3 -X utf8 -m unittest discover -s weekly/tests -p 'test_weekly_local.py'
+
+test:qcc-js:
+  stage: test
+  tags: [macmini]
+  allow_failure: true
+  script:
+    - node -v
+    - node --test query/tests/test_qcc_scripts.js
