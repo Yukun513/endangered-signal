@@ -1,0 +1,23 @@
+﻿# 探针流水线：只为摸清 Runner 环境，跑完即可删
+stages: [probe]
+
+probe:k8s-image:
+  stage: probe
+  tags: [kubernetes]
+  image: python:3.11-slim
+  allow_failure: true
+  script:
+    - echo "容器镜像可用"
+    - python -V
+    - which node || echo "无 node"
+
+probe:az15-shell:
+  stage: probe
+  tags: [az15]
+  allow_failure: true
+  script:
+    - echo "shell executor 探测"
+    - uname -a
+    - python3 -V || echo "无 python3"
+    - node -v || echo "无 node"
+    - git --version
