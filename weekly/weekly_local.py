@@ -1105,7 +1105,7 @@ def render_xml(report: Report) -> str:
             f"<bookmark name=\"信号池 Base（全部 {report.stats['total']} 条明细、分数构成、信号日期）\" href={quoteattr(BASE_URL)}/>",
             '<h3 folded="true">附录C 查数进度</h3>',
             (
-                f"<p>每 3 天 09:30 一批、每次 ≤20 家（普通账号防风控，2026-11-26 用户定版）；累计逐家核实 {report.reviewed_count} 家。"
+                f"<p>每天 09:30 一批、每次 ≤20 家（普通账号防风控；2026-12-01 起每天跑）；累计逐家核实 {report.reviewed_count} 家。"
                 "后续以财产线索为主信号逐批查核；中登网不脚本化，周报不依赖特殊账号权限。</p>"
             ),
             '<h3 folded="true">附录D 程序内跟踪</h3>',

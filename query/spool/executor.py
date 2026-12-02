@@ -258,7 +258,7 @@ def select_command(
 ) -> dict[str, Any]:
     day = dt.date.fromisoformat(date_iso) if date_iso else local_today()
     run_id = run_id or new_run_id(day)
-    # 企查查防风控纪律是每日 ≤20 家；计划任务每 3 天一批，正好一天一批。
+    # 企查查防风控纪律是每日 ≤20 家；计划任务每天一批，正好一天一批。
     # 界面「立即运行」若当天已有一批真实写回，则本日批次视为已完成——
     # 返回既成事实供上层报“跳过”，既不重复烧额度，也不让计划任务报失败。
     if fields_file is None and not allow_second_batch:
