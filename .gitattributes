@@ -1,4 +1,4 @@
-﻿# 统一换行：入库按 LF，Windows 检出按 CRLF
+# 统一换行：入库按 LF，Windows 检出按 CRLF
 * text=auto
 *.py text eol=lf
 *.js text eol=lf

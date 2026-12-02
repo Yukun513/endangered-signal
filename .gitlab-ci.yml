@@ -1,23 +1,31 @@
-﻿# 探针流水线：只为摸清 Runner 环境，跑完即可删
-stages: [probe]
+# 濒危企业信号 · 离线测试流水线
+# 说明：本仓库测试全部离线、零第三方依赖（weekly_local.py 仅标准库；
+# query/tests 只依赖 spool/* 与标准库），因此无需 pip install。
+# Runner：az15 = Ubuntu 22.04 + Python 3.10；macmini = macOS，跑 node 测试。
 
-probe:k8s-image:
-  stage: probe
-  tags: [kubernetes]
-  image: python:3.11-slim
-  allow_failure: true
-  script:
-    - echo "容器镜像可用"
-    - python -V
-    - which node || echo "无 node"
+stages: [test]
 
-probe:az15-shell:
-  stage: probe
+variables:
+  PYTHONUTF8: "1"
+  PYTHONDONTWRITEBYTECODE: "1"
+  GIT_DEPTH: "1"
+
+test:query:
+  stage: test
   tags: [az15]
+  script:
+    - python3 -X utf8 -m unittest discover -s query/tests -p 'test_offline.py'
+
+test:weekly:
+  stage: test
+  tags: [az15]
+  script:
+    - python3 -X utf8 -m unittest discover -s weekly/tests -p 'test_weekly_local.py'
+
+test:qcc-js:
+  stage: test
+  tags: [macmini]
   allow_failure: true
   script:
-    - echo "shell executor 探测"
-    - uname -a
-    - python3 -V || echo "无 python3"
-    - node -v || echo "无 node"
-    - git --version
+    - node -v
+    - node --test query/tests/test_qcc_scripts.js
