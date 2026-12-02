@@ -31,6 +31,6 @@ test_week_number_and_same_week_run_id_do_not_increment (test_weekly_local.Weekly
 test_xml_layout_five_columns_links_details_and_folded_appendix (test_weekly_local.WeeklyLocalTests.test_xml_layout_five_columns_links_details_and_folded_appendix) ... ok
 
 ----------------------------------------------------------------------
-Ran 28 tests in 0.701s
+Ran 28 tests in 0.489s
 
 OK
