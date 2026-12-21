@@ -1,18 +1,18 @@
 # 供 lead 使用的 schedule_create 参数（不要在本实现任务中创建）
 
-- `title`: `每3天执行信号池查数与Base写回`
+- `title`: `每天执行信号池查数与Base写回`
 - `target`: `new_once`
 - 建议起始规则（lead 创建前按实际下一槽位核对 DTSTART）：
 
 ```text
 DTSTART;TZID=Asia/Shanghai:20261127T093000
-RRULE:FREQ=DAILY;INTERVAL=3
+RRULE:FREQ=DAILY
 ```
 
 `prompt` 原文：
 
 ```text
-调用 signal-pool-ops 技能，严格按 references/runbook.md 完成一次信号池查数与 Base 写回。使用统一灯泡 profile=claude-app，Base/IM 均 --as bot；工作目录 D:\qcc-work\signal-automation\query。每批含复核最多20家，只按实时Base完整分页和完成标记重新选批，不使用旧targets/rids/todo或历史表序当队列。
+调用 signal-pool-ops 技能，严格按 references/runbook.md 完成一次信号池查数与 Base 写回。使用统一灯泡 profile=claude-app，Base/IM 均 --as bot；工作目录 D:\qcc-work\signal-automation\query。每批最多20家：没查过的优先查，都查完了就回查上次有数据、且上次查数距今最久的企业；待复核（无数据）一律跳过。只按实时Base完整分页和完成标记重新选批，不使用旧targets/rids/todo或历史表序当队列。
 
 正常路径无需中途追问，按 select → chrome-devtools MCP采集并在导航前保存window.__batch3Results → merge-banner → normalize → dry-run → write-one --live并立即逐字段record-get → write-rest --live串行处理至多19条 → verify全量逐rid回读封存 → notify --live 自动完成。不得临场修改字段规则、候选匹配规则、payload或hash；不得把test_one.json当upsert输入。成功后只由灯泡私聊 ou_7ab581ba002c795220978c2b5e37f5c1，不自动发群。
 

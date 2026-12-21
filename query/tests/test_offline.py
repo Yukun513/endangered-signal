@@ -24,6 +24,7 @@ FIX = ROOT / "tests" / "fixtures"
 TMP = ROOT / "tests" / ".tmp"
 
 from spool.core import (  # noqa: E402
+    ARCHIVE_TABLE_ID,
     DONE_RE,
     PENDING,
     T1,
@@ -37,7 +38,15 @@ from spool.core import (  # noqa: E402
     SchemaError,
     VerificationError,
     append_followup,
+    archive_plan,
+    archive_reason,
+    build_archive_fields,
+    build_create_payload,
+    build_delete_payload,
+    cancellation_date,
     make_payload,
+    normalize_datetime,
+    normalize_status,
     parse_count,
     parse_estimate,
     records_from_page,
@@ -45,6 +54,9 @@ from spool.core import (  # noqa: E402
     sha256_json,
     split_payload,
     sum_clues,
+    validate_archive_schema,
+    validate_create_payload,
+    validate_delete_payload,
     validate_payload,
     validate_schema,
     value_tier,
@@ -52,6 +64,10 @@ from spool.core import (  # noqa: E402
 from spool.executor import (  # noqa: E402
     StateError,
     alert_command,
+    archive_plan_command,
+    archive_purge_command,
+    archive_write_command,
+    banner_pending_command,
     dry_run_command,
     merge_banner_command,
     normalize_command,
@@ -115,16 +131,64 @@ def ok_envelope(data):
     )
 
 
+def archive_fields_envelope():
+    """03·归档表（已出池）的真实 12 字段形状，用户 2026-12-21 手动精简后的定版。"""
+    return {
+        "ok": True,
+        "identity": "bot",
+        "data": {
+            "fields": [
+                {"name": "债务人", "type": "text", "id": "fldM5Lhnva"},
+                {"name": "案号", "type": "text", "id": "fldPRUN9QK"},
+                {"name": "集团归属", "type": "text", "id": "fldCAKD0vn"},
+                {"name": "信号日期", "type": "datetime", "id": "fldlO4GOT1"},
+                {"name": "信号明细", "type": "text", "id": "fldc9flnz9"},
+                {"name": "查核日期", "type": "text", "id": "fldB38GKas"},
+                {"name": "跟进记录", "type": "text", "id": "fldOyjhPKr"},
+                {"name": "历史备注", "type": "text", "id": "fldpGQYooR"},
+                {"name": "文书id", "type": "text", "id": "fldft5tDft"},
+                {
+                    "name": "窗口状态",
+                    "type": "select",
+                    "id": "fldjZjTADa",
+                    "options": [{"name": n} for n in ("可触达", "待核实", "疑似关闭", "已关闭")],
+                },
+                {
+                    "name": "出池原因",
+                    "type": "select",
+                    "id": "fldmYJoQRP",
+                    "options": [{"name": n} for n in ("注销", "吊销", "已破产", "其他")],
+                },
+                {"name": "出池说明", "type": "text", "id": "fldmk04Wdm"},
+            ]
+        },
+    }
+
+
 class FakeLark:
     """In-memory implementation of only the gateway's allowed commands."""
 
-    def __init__(self, records=None, pages=None, corrupt_first_write=False):
+    def __init__(self, records=None, pages=None, corrupt_first_write=False, archive=None):
         self.records = {r["record_id"]: copy.deepcopy(r) for r in (records or [])}
+        self.archive = [copy.deepcopy(r) for r in (archive or [])]
         self.pages = pages
         self.calls = []
         self.messages = []
         self.updates = []
+        self.creates = []
+        self.deletes = []
         self.corrupt_first_write = corrupt_first_write
+
+    def _table(self, args):
+        return args[args.index("--table-id") + 1] if "--table-id" in args else None
+
+    def _read_at_file(self, spec):
+        """--json @name 是相对 run_dir 的；测试里由 run_dir 属性显式指定。"""
+        assert spec.startswith("@"), f"--json should be a file reference, got {spec!r}"
+        root = getattr(self, "run_dir", None)
+        assert root is not None, "FakeLark.run_dir must be set before using @file arguments"
+        path = Path(root) / spec[1:]
+        return json.loads(path.read_text(encoding="utf-8"))
 
     def __call__(self, argv):
         self.calls.append(copy.deepcopy(argv))
@@ -132,15 +196,32 @@ class FakeLark:
         key = (args[0], args[1])
         assert "--profile" in args and args[args.index("--profile") + 1] == "claude-app"
         assert "--as" in args and args[args.index("--as") + 1] == "bot"
+        table = self._table(args)
         if key == ("base", "+field-list"):
+            if table == ARCHIVE_TABLE_ID:
+                return ok_envelope(archive_fields_envelope()["data"])
             return ok_envelope(fields_envelope()["data"])
         if key == ("base", "+record-list"):
+            if table == ARCHIVE_TABLE_ID:
+                offset = int(args[args.index("--offset") + 1])
+                rows = self.archive[offset:offset + 200]
+                return ok_envelope({
+                    "records": copy.deepcopy(rows),
+                    "fields": ["债务人", "出池原因"],
+                    "has_more": offset + 200 < len(self.archive),
+                })
             offset = int(args[args.index("--offset") + 1])
             assert self.pages is not None
             selected = self.pages[0 if offset == 0 else 1]
             return ok_envelope(selected["data"])
         if key == ("base", "+record-get"):
             rid = args[args.index("--record-id") + 1]
+            pool = self.archive if table == ARCHIVE_TABLE_ID else None
+            if pool is not None:
+                for row in pool:
+                    if row["record_id"] == rid:
+                        return ok_envelope({"record": copy.deepcopy(row)})
+                return types.SimpleNamespace(returncode=1, stdout="", stderr="missing fake archive row")
             if rid not in self.records:
                 return types.SimpleNamespace(returncode=1, stdout="", stderr="missing fake record")
             return ok_envelope({"record": copy.deepcopy(self.records[rid])})
@@ -152,6 +233,23 @@ class FakeLark:
                 if self.corrupt_first_write and len(self.updates) == 1:
                     self.records[rid]["fields"]["财产线索数"] = 123456
             return ok_envelope({})
+        if key == ("base", "+record-batch-create"):
+            assert table == ARCHIVE_TABLE_ID
+            payload = self._read_at_file(args[args.index("--json") + 1])
+            self.creates.append(copy.deepcopy(payload))
+            ids = []
+            for fields in payload["create_records"]:
+                rid = f"recARCHIVE{len(self.archive) + 1:05d}"
+                self.archive.append({"record_id": rid, "fields": copy.deepcopy(fields)})
+                ids.append(rid)
+            return ok_envelope({"record_id_list": ids})
+        if key == ("base", "+record-delete"):
+            assert "--yes" in args
+            payload = self._read_at_file(args[args.index("--json") + 1])
+            self.deletes.append(copy.deepcopy(payload))
+            for rid in payload["record_id_list"]:
+                self.records.pop(rid, None)
+            return ok_envelope({"deleted": len(payload["record_id_list"])})
         if key == ("im", "+messages-send"):
             self.messages.append(copy.deepcopy(args))
             return ok_envelope({"message_id": "om_OFFLINE"})
@@ -258,6 +356,9 @@ class MappingTests(OfflineCase):
         self.assertEqual([value_tier(v) for v in (10, 3, 1, 0.3, 0.299, 0, None)], [T1, T2, T3, T4, T5, T5, PENDING])
         self.assertEqual(parse_estimate("8431万")["value"], 0.8431)
         self.assertEqual(parse_estimate("11亿")["value"], 11.0)
+        self.assertEqual(parse_estimate("4300元")["value"], 0.000043)
+        self.assertEqual(parse_estimate("4300元")["display"], "4300元")
+        self.assertEqual(value_tier(parse_estimate("4300元")["value"]), T5)
         self.assertIsNone(parse_estimate("9999+亿")["value"])
         self.assertEqual(sum_clues("999+", "5"), (1004, "1004+", True))
         self.assertEqual(sum_clues(None, 0), (None, "缺失", False))
@@ -269,6 +370,8 @@ class MappingTests(OfflineCase):
         payload, _ = self.normalize_one(result)
         fields = payload["update_records"][rec_id(21)]
         self.assertEqual(fields["存续状态"], "注销")
+        # 2026-12-03：注销必须同步关窗口，否则周报「已关闭」永远不涨、可触达虚高
+        self.assertEqual(fields["窗口状态"], "已关闭")
         self.assertEqual(fields["价值档"], T4)
         self.assertIn("窗口关闭停止深查", fields["跟进记录"])
 
@@ -326,7 +429,7 @@ class MappingTests(OfflineCase):
 
 
 class ExecutorTests(OfflineCase):
-    def test_select_full_pagination_reviews_then_fresh_20_and_iso(self):
+    def test_select_full_pagination_skips_review_then_fresh_20_and_iso(self):
         records = []
         for i in range(1, 281):
             note = "11-01查核(本地CC)：完成" if i <= 256 else ""
@@ -337,9 +440,11 @@ class ExecutorTests(OfflineCase):
         manifest = select_command(self.tmp, run_id="select-20", date_iso="2026-11-26", runner=fake)
         selected = manifest["selection"]["records"]
         self.assertEqual(len(selected), 20)
-        self.assertEqual([r["idx"] for r in selected[:3]], [203, 241, 257])
-        self.assertEqual([r["idx"] for r in selected[-1:]], [274])
-        self.assertEqual(manifest["selection"]["selected_review"], 2)
+        # 待复核是终态：idx 203/241 永不回队，名额全部让给新记录
+        self.assertEqual([r["idx"] for r in selected[:3]], [257, 258, 259])
+        self.assertEqual([r["idx"] for r in selected[-1:]], [276])
+        self.assertEqual(manifest["selection"]["selected_review"], 0)
+        self.assertEqual(manifest["selection"]["review_skipped"], 2)
         self.assertEqual(manifest["run_date_iso"], "2026-11-26")
         self.assertEqual(manifest["run_date_mmdd"], "11-26")
         offsets = [c[c.index("--offset") + 1] for c in fake.calls if c[2] == "+record-list"]
@@ -494,11 +599,265 @@ class ExecutorTests(OfflineCase):
                 self.tmp, "merge-banner", rid=rec_id(1), keyno="key-1", banner_file=banner_file,
             )
 
+    def test_banner_merge_accepts_page_capture_firm_and_null_banner(self):
+        """2026-12-10 两请求模式：页面捕获文件同时带 firm 时补全公司数据；n 为 null 表示无横幅。"""
+        name = "页面捕获离线有限公司"
+        records = [record(1, name)]
+        fields_file = self.tmp / "fields.json"
+        records_file = self.tmp / "records.json"
+        write_json(fields_file, fields_envelope())
+        write_json(records_file, page(records))
+        select_command(
+            self.tmp, run_id="page-capture", date_iso="2026-12-10",
+            fields_file=fields_file, records_file=records_file,
+        )
+        # searchOnly 采集：只有 keyno，没有 firm
+        row = {"rid": rec_id(1), "idx": 1, "name": name, "selected_keyno": "key-1"}
+        write_json(self.tmp / "runs" / "page-capture" / "qcc_state.json", [row])
+        banner_file = self.tmp / "page.json"
+        page_row = {
+            "n": "999+", "val": "69亿", "keyno": "key-1",
+            "firm": {"keyno": "key-1", "name": name, "clueSelf": 1074, "clueRelated": 1665},
+        }
+        write_json(banner_file, page_row)
+        result = merge_banner_command(
+            self.tmp, "page-capture", rid=rec_id(1), keyno="key-1", banner_file=banner_file,
+        )
+        self.assertTrue(result["banner_present"])
+        self.assertTrue(result["firm_from_page"])
+        merged = read_json(self.tmp / "runs" / "page-capture" / "qcc_results.json")
+        self.assertEqual(merged[0]["firm"]["clueSelf"], 1074)
+        self.assertEqual(merged[0]["banner"], {"n": "999+", "val": "69亿", "keyno": "key-1"})
+
+        # n 为 null：页面确实没有估值，banner 记为 None 而不是空壳对象
+        write_json(banner_file, {"n": None, "val": None, "keyno": "key-1", "firm": {"keyno": "key-1", "name": name}})
+        result = merge_banner_command(
+            self.tmp, "page-capture", rid=rec_id(1), keyno="key-1", banner_file=banner_file,
+        )
+        self.assertFalse(result["banner_present"])
+        merged = read_json(self.tmp / "runs" / "page-capture" / "qcc_results.json")
+        self.assertIsNone(merged[0]["banner"])
+
+        # 页面捕获的 keyno 与绑定不一致时必须拒绝
+        write_json(banner_file, {"n": "1", "val": "1万", "keyno": "wrong", "firm": {"keyno": "wrong", "name": name}})
+        with self.assertRaises(QccDataError):
+            merge_banner_command(
+                self.tmp, "page-capture", rid=rec_id(1), keyno="key-1", banner_file=banner_file,
+            )
+
+    def test_banner_pending_lists_only_unmerged_bound_rows(self):
+        """2026-12-09 限频续点：已 merge（含 null）算查过，未 merge 的精确绑定才待补。"""
+        name = "精确绑定离线有限公司"
+        records = [record(1, name)]
+        fields_file = self.tmp / "fields.json"
+        records_file = self.tmp / "records.json"
+        write_json(fields_file, fields_envelope())
+        write_json(records_file, page(records))
+        select_command(
+            self.tmp, run_id="banner-resume", date_iso="2026-11-26",
+            fields_file=fields_file, records_file=records_file,
+        )
+        run_dir = self.tmp / "runs" / "banner-resume"
+        rows = [
+            {"rid": rec_id(1), "idx": 1, "name": name, "selected_keyno": "key-1",
+             "firm": {"keyno": "key-1", "name": name}},
+            {"rid": rec_id(2), "idx": 2, "name": name, "selected_keyno": "key-2",
+             "firm": {"keyno": "key-2", "name": name}, "banner": None},
+            {"rid": rec_id(3), "idx": 3, "name": name, "review_reason": "no_result"},
+        ]
+        write_json(run_dir / "qcc_state.json", rows)
+
+        pending = banner_pending_command(self.tmp, "banner-resume")
+        self.assertEqual(pending["pending_count"], 1)
+        self.assertEqual(pending["pending"][0]["rid"], rec_id(1))
+        self.assertEqual(pending["merged_count"], 1)      # banner:null 也是查过
+        self.assertEqual(pending["not_bound_count"], 1)   # 未精确绑定不补横幅
+        self.assertEqual(pending["next"], "collect pending banners then merge-banner each")
+        self.assertTrue((run_dir / "banner-pending.json").is_file())
+
+        banner_file = self.tmp / "banner.json"
+        write_json(banner_file, {"n": "9", "val": "4300元", "keyno": "key-1"})
+        merge_banner_command(
+            self.tmp, "banner-resume", rid=rec_id(1), keyno="key-1", banner_file=banner_file,
+        )
+        done = banner_pending_command(self.tmp, "banner-resume")
+        self.assertEqual(done["pending_count"], 0)
+        self.assertEqual(done["next"], "normalize")
+
+    def test_banner_pending_refuses_after_write_started(self):
+        from spool.executor import StateError
+        run_dir = self.tmp / "runs" / "banner-late"
+        run_dir.mkdir(parents=True)
+        write_json(run_dir / "manifest.json", {"run_id": "banner-late", "state": "rest_written"})
+        with self.assertRaises(StateError):
+            banner_pending_command(self.tmp, "banner-late")
+
     def test_notify_and_alert_dry_run_send_nothing(self):
         fake = FakeLark()
         alert = alert_command(self.tmp, "离线异常", dry_run=True, runner=fake)
         self.assertFalse(alert["sent"])
         self.assertEqual(fake.messages, [])
+
+    def test_normalize_status_maps_kaiye_to_zaiye(self):
+        # 2026-12-14：企查查只给「开业」时，旧逻辑判待复核=永久跳过，一天吃 3 家。
+        opts = {"存续", "在业", "吊销", "注销", "迁出"}
+        self.assertEqual(normalize_status("开业", opts), "在业")
+        self.assertEqual(normalize_status("开业", {"存续", "注销"}), "存续")
+        self.assertEqual(normalize_status("开业", {"注销", "吊销"}), None)
+        # 既有前缀规则不受影响
+        self.assertEqual(normalize_status("存续（在营、开业、在册）", opts), "存续")
+        self.assertEqual(normalize_status("注销", opts), "注销")
+        self.assertEqual(normalize_status("吊销，未注销", opts), "吊销")
+
+
+class ArchiveTests(OfflineCase):
+    """03·归档（已出池）：注销/吊销 出池，01 只留仍在窗口期内的企业。"""
+
+    def archive_setup(self, name="退市离线有限公司", status="注销", run_id="archive-case"):
+        source = load(FIX / "results" / "r21.json")
+        source["name"] = name
+        source["status"] = status
+        records = [record(21, name, note="旧跟进\n注销(2025-05-21)")]
+        source["rid"] = records[0]["record_id"]
+        self.prepare(records, [source], run_id=run_id)
+        fake = FakeLark(records=records)
+        fake.run_dir = self.tmp / "runs" / run_id
+        dry_run_command(self.tmp, run_id, runner=fake)
+        write_one_command(self.tmp, run_id, live=True, runner=fake)
+        write_rest_command(self.tmp, run_id, live=True, runner=fake)
+        verify_command(self.tmp, run_id, runner=fake)
+        return fake, records[0]["record_id"]
+
+    def test_reason_gate_only_accepts_out_of_pool_statuses(self):
+        self.assertEqual(archive_reason("注销"), "注销")
+        self.assertEqual(archive_reason(["吊销"]), "吊销")
+        self.assertIsNone(archive_reason("存续"))
+        self.assertIsNone(archive_reason(""))
+        with self.assertRaises(PayloadError):
+            build_archive_fields({"债务人": "x"}, reason="存续", mmdd="12-21")
+
+    def test_archive_fields_projection_keeps_twelve_columns(self):
+        source = {
+            "债务人": "退市离线有限公司",
+            "案号": "票交所202610-91510107MA67BHU79A",
+            "集团归属": "朗基地产集团",
+            "信号明细": "A10(母集团重风险)x0.5^5d/60d=9.4 ×W0.5",
+            "信号日期": "2026-11-06T00:00:00.000+08:00",
+            "跟进记录": "旧\n⚠注销(2025-05-21)。窗口关闭停止深查",
+            "窗口状态": ["已关闭"],
+            "存续状态": ["注销"],
+            "预估价值(亿)": 1.73,
+            "价值档": ["T3(1~3亿)x1.3"],
+        }
+        fields = build_archive_fields(source, reason="注销", mmdd="12-21")
+        self.assertEqual(set(fields), set(archive_fields_envelope_names()))
+        self.assertEqual(fields["窗口状态"], "已关闭")
+        self.assertEqual(fields["出池原因"], "注销")
+        self.assertEqual(fields["信号日期"], "2026-11-06 00:00:00")
+        self.assertIn("2025-05-21", fields["出池说明"])
+        self.assertIn("x0.5^5d/60d", fields["信号明细"])  # ^ 不得被吞掉
+        self.assertNotIn("预估价值(亿)", fields)
+        self.assertNotIn("价值档", fields)
+
+    def test_datetime_and_cancellation_helpers(self):
+        self.assertEqual(normalize_datetime("2026-11-06T00:00:00.000+08:00"), "2026-11-06 00:00:00")
+        self.assertEqual(normalize_datetime("2026-11-06"), "2026-11-06 00:00:00")
+        self.assertIsNone(normalize_datetime(None))
+        self.assertEqual(cancellation_date("⚠注销(2025-05-21)"), "2025-05-21")
+        self.assertIsNone(cancellation_date("⚠吊销，未注销"))
+
+    def test_delete_payload_is_strictly_bounded(self):
+        validate_delete_payload({"record_id_list": ["recA", "recB"]})
+        with self.assertRaises(PayloadError):
+            validate_delete_payload({"record_id_list": []})
+        with self.assertRaises(PayloadError):
+            validate_delete_payload({"record_id_list": ["recA"], "extra": 1})
+        with self.assertRaises(PayloadError):
+            validate_delete_payload({"record_id_list": ["bad-id"]})
+        with self.assertRaises(PayloadError):
+            validate_delete_payload({"record_id_list": ["recA", "recA"]})
+        with self.assertRaises(PayloadError):
+            validate_delete_payload({"record_id_list": [f"rec{i}" for i in range(21)]})
+
+    def test_create_payload_rejects_wrapped_fields(self):
+        with self.assertRaises(PayloadError):
+            validate_create_payload({"create_records": [{"fields": {"债务人": "x"}}]})
+        with self.assertRaises(PayloadError):
+            validate_create_payload({"create_records": [{"债务人": "x", "综合分": 1}]})
+        with self.assertRaises(PayloadError):
+            validate_create_payload({"create_records": [{"债务人": "  "}]})
+
+    def test_archive_schema_detects_drifted_field(self):
+        envelope = archive_fields_envelope()
+        validate_archive_schema(envelope["data"]["fields"])
+        broken = copy.deepcopy(envelope)
+        for field in broken["data"]["fields"]:
+            if field["name"] == "出池原因":
+                field["options"] = [{"name": "注销"}]
+        with self.assertRaises(SchemaError):
+            validate_archive_schema(broken["data"]["fields"])
+
+    def test_full_archive_cycle_creates_then_deletes(self):
+        fake, rid = self.archive_setup()
+        plan = archive_plan_command(self.tmp, "archive-case", runner=fake)
+        self.assertEqual(plan["count"], 1)
+        with self.assertRaises(StateError):
+            archive_write_command(self.tmp, "archive-case", runner=fake)  # 必须 --live
+        written = archive_write_command(self.tmp, "archive-case", live=True, runner=fake)
+        self.assertEqual(written["created"], 1)
+        self.assertTrue(all(row["ok"] for row in written["rows"]))
+        self.assertEqual(len(fake.archive), 1)
+        created = fake.archive[0]["fields"]
+        self.assertEqual(created["出池原因"], "注销")
+        self.assertEqual(created["债务人"], "退市离线有限公司")
+        self.assertEqual(created["窗口状态"], "已关闭")
+        purged = archive_purge_command(self.tmp, "archive-case", live=True, runner=fake)
+        self.assertEqual(purged["deleted"], 1)
+        self.assertNotIn(rid, fake.records)
+        self.assertEqual(list(fake.deletes[0]), ["record_id_list"])
+        manifest = read_json(self.tmp / "runs" / "archive-case" / "manifest.json")
+        self.assertEqual(manifest["state"], "archive_done")
+
+    def test_archive_skips_firms_already_in_archive(self):
+        fake, rid = self.archive_setup()
+        fake.archive.append({"record_id": "recARCHIVEOLD01", "fields": {
+            "债务人": "退市离线有限公司", "出池原因": "注销"}})
+        plan = archive_plan_command(self.tmp, "archive-case", runner=fake)
+        self.assertEqual(plan["count"], 0)
+        self.assertEqual(plan["plan"]["skipped"][0]["reason"], "already_in_archive")
+
+    def test_archive_refuses_when_live_readback_disagrees(self):
+        fake, rid = self.archive_setup()
+        # 回读时把存续状态改回存续：说明写回值没生效，不能归档、更不能删
+        fake.records[rid]["fields"]["存续状态"] = ["存续"]
+        with self.assertRaises(ConflictError):
+            archive_plan_command(self.tmp, "archive-case", runner=fake)
+        self.assertEqual(fake.deletes, [])
+        self.assertEqual(fake.creates, [])
+
+    def test_archive_requires_a_sealed_run(self):
+        records = [record(1, "未封存离线有限公司")]
+        fields_file = self.tmp / "fields.json"
+        records_file = self.tmp / "records.json"
+        write_json(fields_file, fields_envelope())
+        write_json(records_file, page(records))
+        select_command(
+            self.tmp, run_id="no-seal", date_iso="2026-11-26",
+            fields_file=fields_file, records_file=records_file,
+        )
+        fake = FakeLark(records=records)
+        with self.assertRaises(StateError):
+            archive_plan_command(self.tmp, "no-seal", runner=fake)
+
+    def test_purge_refuses_before_archive_write(self):
+        fake, rid = self.archive_setup(run_id="purge-early")
+        with self.assertRaises(StateError):
+            archive_purge_command(self.tmp, "purge-early", live=True, runner=fake)
+        self.assertEqual(fake.deletes, [])
+
+
+def archive_fields_envelope_names():
+    return [f["name"] for f in archive_fields_envelope()["data"]["fields"]]
 
 
 if __name__ == "__main__":

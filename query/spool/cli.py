@@ -20,6 +20,10 @@ from .core import (
 from .executor import (
     StateError,
     alert_command,
+    archive_plan_command,
+    archive_purge_command,
+    archive_write_command,
+    banner_pending_command,
     dry_run_command,
     merge_banner_command,
     normalize_command,
@@ -63,6 +67,9 @@ def parser() -> argparse.ArgumentParser:
     sp.add_argument("--keyno", required=True)
     sp.add_argument("--banner-file", type=Path, required=True)
 
+    sp = sub.add_parser("banner-pending", help="read-only list of bound firms still needing a banner")
+    run_id_arg(sp)
+
     sp = sub.add_parser("normalize", help="build one source payload/preview/hash from saved QCC results")
     run_id_arg(sp)
     sp.add_argument("--qcc-results", type=Path, required=True)
@@ -83,6 +90,20 @@ def parser() -> argparse.ArgumentParser:
 
     sp = sub.add_parser("resume", help="read-only recovery decision from per-rid live readback")
     run_id_arg(sp)
+
+    sp = sub.add_parser(
+        "archive-plan",
+        help="read-only: plan which 注销/吊销 rows move out of 01 into 03 (已出池)",
+    )
+    run_id_arg(sp)
+
+    sp = sub.add_parser("archive-write", help="create the planned rows in 03 and read every field back")
+    run_id_arg(sp)
+    sp.add_argument("--live", action="store_true")
+
+    sp = sub.add_parser("archive-purge", help="delete the archived rows from 01 only after 03 readback passed")
+    run_id_arg(sp)
+    sp.add_argument("--live", action="store_true")
 
     sp = sub.add_parser("notify", help="private success summary to the fixed user only; never a group")
     run_id_arg(sp)
@@ -123,6 +144,8 @@ def main(argv: Optional[list[str]] = None) -> int:
                 keyno=args.keyno,
                 banner_file=args.banner_file,
             )
+        elif args.command == "banner-pending":
+            result = banner_pending_command(args.workdir, args.run_id)
         elif args.command == "normalize":
             result = normalize_command(args.workdir, args.run_id, args.qcc_results)
         elif args.command == "dry-run":
@@ -135,6 +158,12 @@ def main(argv: Optional[list[str]] = None) -> int:
             result = verify_command(args.workdir, args.run_id)
         elif args.command == "resume":
             result = resume_command(args.workdir, args.run_id)
+        elif args.command == "archive-plan":
+            result = archive_plan_command(args.workdir, args.run_id)
+        elif args.command == "archive-write":
+            result = archive_write_command(args.workdir, args.run_id, live=args.live)
+        elif args.command == "archive-purge":
+            result = archive_purge_command(args.workdir, args.run_id, live=args.live)
         elif args.command == "notify":
             result = notify_command(args.workdir, args.run_id, live=args.live, dry_run=args.dry_run)
         elif args.command == "alert":

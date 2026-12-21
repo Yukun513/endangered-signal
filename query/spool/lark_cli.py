@@ -23,7 +23,14 @@ BASE_READS = {
 }
 LIVE_WRITES = {
     ("base", "+record-batch-update"),
+    ("base", "+record-batch-create"),
+    ("base", "+record-delete"),
     ("im", "+messages-send"),
+}
+# 2026-12-21：查数到注销/吊销要把记录从 01 移进 03，因此放开建/删。
+# 仍要求显式 live=True，dry_run 分支只放行 BASE_READS，写命令一律拒绝。
+HIGH_RISK_WRITES = {
+    ("base", "+record-delete"),
 }
 NATIVE_RECORDS_PATH = (
     "/open-apis/bitable/v1/apps/NtirbnCCTamOyusWDUJcfR3cnVc"
@@ -131,6 +138,11 @@ def build_argv(
     cleaned.extend(["--profile", PROFILE])
     if key[0] in ("base", "im", "api"):
         cleaned.extend(["--as", IDENTITY])
+    # 2026-12-21：+record-delete 是 high-risk-write，CLI 要求显式 --yes。
+    # 只有调用方已经走完 03 建成功+回读校验才会走到这里，所以在此补齐 --yes，
+    # 避免调用方各自漏传；写错表仍需人工在 03 回查。
+    if key in HIGH_RISK_WRITES and "--yes" not in cleaned:
+        cleaned.append("--yes")
     return [executable or os.environ.get("LARK_CLI", "lark-cli"), *cleaned]
 
 

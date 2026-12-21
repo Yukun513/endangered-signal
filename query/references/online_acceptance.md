@@ -6,7 +6,7 @@
 
 1. 确认 `lark-cli` 的 `claude-app` 是灯泡 profile，bot 对目标 Base 有 record read/update 权限，固定 open_id 可接收灯泡 P2P；不要切换到馒头或其他 profile。
 2. 运行一次实时 `select`，确认 `field-list` 返回命名字段和全部所需选项，`record-list` 完整分页且每行有真实 `record_id`。若仍是旧版无 rid 行数组，停止并升级/适配 CLI 输出，不得回填旧 rid。
-3. 对照 selection：完成标记排除准确、复核优先且占 20 名额、总数不超过 20、run_date_iso/MM-DD 与 manifest/批锁/hash 齐全。历史 203/241+257 只作观察，不作预期硬编码。
+3. 对照 selection：完成标记排除准确、待复核（无数据）一律跳过并计入 `review_skipped`、新记录优先、老企业按最久未查轮转回查（`selected_refresh`）、总数不超过 20、run_date_iso/MM-DD 与 manifest/批锁/hash 齐全。历史 203/241+257 只作观察，不作预期硬编码。
 
 ## 2. 浏览器只读采集验收
 

@@ -7,6 +7,7 @@ usable with the copied historical fixtures in fully offline unit tests.
 from __future__ import annotations
 
 import copy
+import datetime as dt
 from decimal import Decimal, InvalidOperation
 import hashlib
 import json
@@ -19,6 +20,28 @@ TABLE_ID = "tblKTZrkVd89qgd6"
 USER_ID = "ou_7ab581ba002c795220978c2b5e37f5c1"
 BASE_URL = f"https://vzyjg03bu3.feishu.cn/base/{BASE_TOKEN}?table={TABLE_ID}"
 BATCH_LIMIT = 20
+
+# 03·归档（已出池）。2026-12-21 用户定版：查数过程中查出注销/吊销，主体资格已灭失、
+# 窗口关闭不再深查，就从 01 主表移出并归档到本表；01 只留仍在窗口期内可触达的企业。
+ARCHIVE_TABLE_ID = "tbltXYdQ49SfXzb3"
+ARCHIVE_REASONS = ("注销", "吊销", "已破产", "其他")
+# 只有这两种"主体资格灭失"自动出池；「已破产」由人工按需填写（02 台账口径已取消搬运）。
+OUT_POOL_STATUSES = ("注销", "吊销")
+WINDOW_OPTIONS = ("可触达", "待核实", "疑似关闭", "已关闭")
+ARCHIVE_FIELD_TYPES = {
+    "债务人": "text",
+    "案号": "text",
+    "集团归属": "text",
+    "信号日期": "datetime",
+    "信号明细": "text",
+    "查核日期": "text",
+    "跟进记录": "text",
+    "历史备注": "text",
+    "文书id": "text",
+    "窗口状态": "select",
+    "出池原因": "select",
+    "出池说明": "text",
+}
 DONE_RE = re.compile(r"(?<!\d)\d{2}-\d{2}查核\((?:本地CC|DSH)\)")
 RUN_RE = re.compile(r"\[run:([A-Za-z0-9_.-]+)\]")
 
@@ -37,6 +60,8 @@ WRITE_TYPES = {
     "司法标签": "text",
     "跟进记录": "text",
     "存续状态": "select",
+    # 2026-12-03：查核判定注销/吊销时同步关窗口，否则周报「已关闭」永远不动
+    "窗口状态": "select",
 }
 WRITE_WHITELIST = frozenset(WRITE_TYPES)
 FORBIDDEN_FIELDS = frozenset({"债务人", "综合分", "record_id", "rid"})
@@ -164,7 +189,14 @@ def _row_id(data: dict[str, Any], index: int, row: Any) -> Optional[str]:
 def records_from_page(envelope: dict[str, Any], *, require_ids: bool = True) -> list[dict[str, Any]]:
     """Accept current record objects and legacy row arrays, never invent rids."""
     data = envelope_data(envelope)
-    rows = data.get("records") or data.get("items") or data.get("data")
+    # 注意：空列表是合法结果（03 归档表首次归档时就是 0 行），
+    # 不能用 `or` 串联，否则空页会被误判成「没有 records 数组」。
+    rows: Any = None
+    for key in ("records", "items", "data"):
+        candidate = data.get(key)
+        if isinstance(candidate, list):
+            rows = candidate
+            break
     if not isinstance(rows, list):
         raise SchemaError("record-list response has no records/items/data array")
     field_defs = data.get("fields") or []
@@ -190,6 +222,18 @@ def records_from_page(envelope: dict[str, Any], *, require_ids: bool = True) -> 
             )
         out.append({"rid": rid, "idx": index + 1, "fields": fields})
     return out
+
+
+def record_is_absent(envelope: dict[str, Any], rid: Optional[str] = None) -> bool:
+    """record-get 命中已删除行时不报错：ok=true，但 record_not_found 里点名该 rid、
+    数据行整行 null。这里只认这个显式信号，避免把「字段全空但真实存在」误判成已删除。"""
+    data = envelope_data(envelope)
+    missing = data.get("record_not_found")
+    if not isinstance(missing, list) or not missing:
+        return False
+    if rid is None:
+        return True
+    return rid in {str(x) for x in missing}
 
 
 def record_from_get(envelope: dict[str, Any], *, expected_rid: Optional[str] = None) -> dict[str, Any]:
@@ -231,12 +275,43 @@ def normalize_record(record: dict[str, Any], idx: int) -> dict[str, Any]:
         "existing_followup": note,
         "is_done": bool(DONE_RE.search(note)),
         "is_review": "待复核" in note or "页面未渲染" in note,
+        # 2026-12-07：回查有数据的老企业时，本次若拿不到估值，用这组旧值兜底，
+        # 不能被空值覆盖成「待评」。
+        "prev": {
+            "clue": cell_scalar(fields.get("财产线索数")),
+            "estimate": cell_scalar(fields.get("预估价值(亿)")),
+            "tier": cell_text(fields.get("价值档")).strip(),
+        },
     }
 
 
-def select_batch(records: list[dict[str, Any]], *, limit: int = BATCH_LIMIT) -> dict[str, Any]:
+def last_mark_date(note: str, today: dt.date) -> Optional[dt.date]:
+    """最近一次 查核/复核 标记的日期（MM-DD 无年份，跨年按去年处理）。"""
+    best: Optional[dt.date] = None
+    for mm, dd in re.findall(r"(?<!\d)(\d{2})-(\d{2})(?:查核|复核)\((?:本地CC|DSH)\)", note or ""):
+        try:
+            cand = dt.date(today.year, int(mm), int(dd))
+        except ValueError:
+            continue
+        if cand > today:
+            try:
+                cand = dt.date(today.year - 1, int(mm), int(dd))
+            except ValueError:
+                continue
+        if best is None or cand > best:
+            best = cand
+    return best
+
+
+def select_batch(
+    records: list[dict[str, Any]],
+    *,
+    limit: int = BATCH_LIMIT,
+    today: Optional[dt.date] = None,
+) -> dict[str, Any]:
     if limit != BATCH_LIMIT:
         raise SelectionError(f"batch limit is hard-fixed to {BATCH_LIMIT}")
+    day = today or dt.date.today()
     normalized = [normalize_record(record, i + 1) for i, record in enumerate(records)]
     rids = [r["rid"] for r in normalized]
     if len(rids) != len(set(rids)):
@@ -245,17 +320,39 @@ def select_batch(records: list[dict[str, Any]], *, limit: int = BATCH_LIMIT) -> 
     for record in pending:
         if not record["name"]:
             raise SelectionError(f"pending record {record['rid']} has empty 债务人")
-    reviews = [r for r in pending if r["is_review"]]
+    # 2026-12-07 定版：
+    # 1) 待复核是终态——首次查数没拿到财产线索/预估价值就标待复核，此后不再重复查。
+    # 2) 新记录优先；新记录查完了，就轮转「已完成且有数据」的企业做更新，
+    #    按最近一次查核/复核日期从旧到新排队，越久没查越先查。
+    review_pool = [r for r in pending if r["is_review"]]
     fresh = [r for r in pending if not r["is_review"]]
-    selected = (reviews + fresh)[:limit]
+    # 只有「上次真的拿到数据」的完成记录才回查：价值档不是待评，或有估值。
+    completed_pool = [
+        r
+        for r in normalized
+        if r["is_done"]
+        and not r["is_review"]
+        and (
+            (r.get("prev", {}).get("tier") or "").strip() not in ("", PENDING)
+            or r.get("prev", {}).get("estimate") is not None
+        )
+    ]
+    completed_pool.sort(key=lambda r: (last_mark_date(r["existing_followup"], day) or dt.date.min, r["idx"]))
+    refresh = [{**r, "is_refresh": True} for r in completed_pool]
+    selected = [{**r, "is_refresh": False} for r in fresh][:limit]
+    if len(selected) < limit:
+        selected.extend(refresh[: limit - len(selected)])
     return {
         "total_records": len(normalized),
         "completed_records": sum(r["is_done"] for r in normalized),
         "pending_records": len(pending),
-        "review_candidates": len(reviews),
+        "review_candidates": len(review_pool),
+        "review_skipped": len(review_pool),
         "fresh_candidates": len(fresh),
-        "selected_review": sum(r["is_review"] for r in selected),
-        "selected_fresh": sum(not r["is_review"] for r in selected),
+        "refresh_candidates": len(refresh),
+        "selected_review": 0,
+        "selected_fresh": sum(not r["is_refresh"] for r in selected),
+        "selected_refresh": sum(r["is_refresh"] for r in selected),
         "snapshot_hint_not_used_as_queue": SNAPSHOT_HINT,
         "records": selected,
     }
@@ -298,13 +395,13 @@ def sum_clues(first: Any, second: Any) -> tuple[Optional[int], str, bool]:
 
 
 def parse_estimate(raw: Any) -> dict[str, Any]:
-    """万 divides by 10000; 亿 keeps its numeric value; plus-value is capped."""
+    """万 divides by 10000; 元 divides by 1e8; 亿 keeps its numeric value; plus-value is capped."""
     if raw is None or not str(raw).strip():
         return {"value": None, "display": "无估值显示", "capped": False, "missing": True}
     if isinstance(raw, (int, float)) and not isinstance(raw, bool):
         raw = f"{raw}亿"
     text = str(raw).strip()
-    match = re.search(r"(\d+(?:\.\d+)?)\s*(\+)?\s*(万|亿)", text)
+    match = re.search(r"(\d+(?:\.\d+)?)\s*(\+)?\s*(万|亿|元)", text)
     if not match:
         return {"value": None, "display": text, "capped": False, "missing": True}
     number_text, plus, unit = match.groups()
@@ -317,6 +414,8 @@ def parse_estimate(raw: Any) -> dict[str, Any]:
         value = None
     elif unit == "万":
         value = float(number / Decimal(10000))
+    elif unit == "元":
+        value = float(number / Decimal(100000000))
     else:
         value = float(number)
     display = f"{number_text}{plus or ''}{unit}"
@@ -360,14 +459,26 @@ def risk_display(value: Optional[int]) -> str:
     return "缺失" if value is None else str(value)
 
 
+# 2026-12-14：企查查对部分主体（含有限公司）只给「开业」，不含存续/在业字样。
+# Base「存续状态」枚举里 开业 无对应项，旧逻辑直接判待复核（待复核=永久跳过），
+# 一天 20 家里能吃 3 家。开业 = 在业 = 在营，按同义词归到「在业」（无在业时才退存续）。
+STATUS_SYNONYMS = (("开业", ("在业", "存续")),)
+
+
 def normalize_status(value: Any, options: set[str]) -> Optional[str]:
     text = cell_text(value).strip()
     if text in options:
         return text
+    for synonym, prefs in STATUS_SYNONYMS:
+        if text.startswith(synonym):
+            for pref in prefs:
+                if pref in options:
+                    return pref
     for prefix in ("注销", "吊销", "存续", "在业", "迁出"):
         if text.startswith(prefix) and prefix in options:
             return prefix
     return None
+
 
 
 def format_partners(partners: Any) -> tuple[Optional[str], bool]:
@@ -494,6 +605,26 @@ def normalize_entry(
     estimate = parse_estimate(estimate_raw)
     tier = value_tier(estimate["value"])
 
+    # 2026-12-07：回查老企业时若本次没取到估值，沿用上次的线索数/估值/价值档，
+    # 只刷新四标签与查核日期，避免把已有数据覆盖成「待评」。
+    kept_prev = False
+    prev = item.get("prev") if isinstance(item.get("prev"), dict) else {}
+    if item.get("is_refresh") and estimate["missing"]:
+        prev_tier = cell_text(prev.get("tier")).strip()
+        prev_clue, _ = parse_count(prev.get("clue"))
+        prev_estimate = prev.get("estimate")
+        if prev_tier and prev_tier != PENDING:
+            if prev_clue is not None:
+                clue_value, clue_display, clue_plus = prev_clue, str(prev_clue), False
+            estimate = {
+                "value": prev_estimate,
+                "display": "沿用上次估值",
+                "capped": False,
+                "missing": False,
+            }
+            tier = prev_tier
+            kept_prev = True
+
     risk = firm.get("risk") if isinstance(firm.get("risk"), dict) else {}
     zx = risk_count(risk, "zx", ("执", "被执行人"))
     zhong = risk_count(risk, "zhong", ("终", "终本案件"))
@@ -532,6 +663,10 @@ def normalize_entry(
     )
     if status is not None:
         fields["存续状态"] = status
+        # 2026-12-03：主体资格灭失必须同步关窗口。只写「存续状态」时，
+        # 周报的「已关闭」永远停在旧值、可触达虚高（实测 12-02/12-03 两家注销未回写）。
+        if status in ("注销", "吊销"):
+            fields["窗口状态"] = "已关闭"
 
     completed = not reasons
     prefix = f"{mmdd}查核(DSH)" if completed else f"{mmdd}复核(DSH)"
@@ -550,6 +685,8 @@ def normalize_entry(
         segments.append("封顶估值不作为有效数值，价值档待评")
     if status in ("注销", "吊销"):
         segments.append(f"⚠{status}。窗口关闭停止深查")
+    if kept_prev:
+        segments.append("本次未取到估值，沿用上次线索数与估值")
     if reasons:
         segments.append("；".join(reasons) + "，待复核")
     entry = f"{prefix}：" + "；".join(segments) + f"。 [run:{run_id}]"
@@ -722,16 +859,230 @@ def prewrite_conflicts(
     return conflicts
 
 
-def build_summary(preview: dict[str, Any], selection: dict[str, Any]) -> str:
+def build_summary(preview: dict[str, Any], selection: dict[str, Any], *, archived: int = 0) -> str:
     rows = preview["rows"]
     risk = [r for r in rows if r.get("risk") and any((r["risk"].get(k) or 0) > 0 for k in ("zx", "zhong", "shi", "xian"))]
     weight = {"xian": 1000, "shi": 500, "zx": 100, "zhong": 10}
     risk.sort(key=lambda r: -sum((r["risk"].get(k) or 0) * w for k, w in weight.items()))
     top = "、".join(r["name"] for r in risk[:3]) or "无"
     closed = sum(r.get("status") in ("注销", "吊销") for r in rows)
+    archived_note = f"已归档出池{archived}家，" if archived else ""
     return (
         f"【信号池查数完成】run={preview['run_id']}；本批{preview['batch_count']}家，"
         f"完成标记{preview['completed_count']}家，待复核{preview['review_count']}家，注销/吊销{closed}家。"
-        f"风险Top：{top}。全量{selection['total_records']}家，旧完成标记{selection['completed_records']}家，"
+        f"{archived_note}风险Top：{top}。全量{selection['total_records']}家，旧完成标记{selection['completed_records']}家，"
         f"运行时重新选批（未使用旧targets/rids/todo）。Base：{BASE_URL}"
     )
+
+
+# ---------------------------------------------------------------------------
+# 03·归档（已出池）
+#
+# 2026-12-21 用户定版流程：查数 → 写回 01 → 回读封存 → 若该批有企业查出
+# 「注销」/「吊销」，则把它从 01 移出、原样归档进 03，并注明出池原因。
+# 破产不进 02（用户已取消该口径），需要时人工在 03 手填「已破产」。
+# ---------------------------------------------------------------------------
+
+ARCHIVE_CHAIN = ("create", "delete")
+OUT_POOL_RE = re.compile(r"注销\((\d{4}-\d{2}-\d{2})\)")
+
+
+def archive_reason(status: Any) -> Optional[str]:
+    """只有主体资格灭失才自动出池；其余状态返回 None 表示留在 01。"""
+    text = cell_text(status).strip()
+    if text in OUT_POOL_STATUSES:
+        return text
+    return None
+
+
+def normalize_datetime(value: Any) -> Optional[str]:
+    """01 的 datetime 是 ISO 串，03 写入用 'YYYY-MM-DD HH:MM:SS'。"""
+    text = cell_text(value).strip()
+    if not text:
+        return None
+    match = re.match(r"^(\d{4}-\d{2}-\d{2})(?:[T ](\d{2}:\d{2}:\d{2}))?", text)
+    if not match:
+        return None
+    day, clock = match.group(1), match.group(2) or "00:00:00"
+    return f"{day} {clock}"
+
+
+def cancellation_date(followup: Any) -> Optional[str]:
+    match = OUT_POOL_RE.search(cell_text(followup))
+    return match.group(1) if match else None
+
+
+def build_archive_fields(
+    source_fields: dict[str, Any],
+    *,
+    reason: str,
+    mmdd: str,
+) -> dict[str, Any]:
+    """把 01 的一条记录投影成 03 的 12 个字段，不做任何估值/评分搬运。"""
+    if reason not in OUT_POOL_STATUSES:
+        raise PayloadError(f"refusing to archive with non-out-of-pool reason: {reason!r}")
+    followup = cell_text(source_fields.get("跟进记录"))
+    cancelled = cancellation_date(followup)
+    detail = f"窗口关闭出池：登记状态={reason}"
+    detail += f"（{reason}日期 {cancelled}）" if cancelled else ""
+    detail += f"；查核 {cell_text(source_fields.get('查核日期')) or mmdd}；原窗口状态={cell_text(source_fields.get('窗口状态')) or '已关闭'}"
+    fields: dict[str, Any] = {
+        "债务人": cell_text(source_fields.get("债务人")).strip(),
+        "案号": cell_text(source_fields.get("案号")) or None,
+        "集团归属": cell_text(source_fields.get("集团归属")) or None,
+        "信号明细": cell_text(source_fields.get("信号明细")) or None,
+        # 以 01 上真实写过的查核日期为准，缺失时退回本批 mmdd。
+        "查核日期": cell_text(source_fields.get("查核日期")) or mmdd,
+        "跟进记录": followup or None,
+        "历史备注": cell_text(source_fields.get("历史备注")) or None,
+        "文书id": cell_text(source_fields.get("文书id")) or None,
+        "窗口状态": "已关闭",
+        "出池原因": reason,
+        "出池说明": detail,
+    }
+    signal_date = normalize_datetime(source_fields.get("信号日期"))
+    if signal_date:
+        fields["信号日期"] = signal_date
+    if not fields["债务人"]:
+        raise PayloadError("archiving a record without 债务人 is refused")
+    unknown = set(fields) - set(ARCHIVE_FIELD_TYPES)
+    if unknown:
+        raise PayloadError(f"non-whitelisted archive fields: {unknown}")
+    return fields
+
+
+def validate_delete_payload(payload: dict[str, Any]) -> None:
+    if not isinstance(payload, dict) or set(payload) != {"record_id_list"}:
+        raise PayloadError("delete body must be exactly {record_id_list: [...]}")
+    ids = payload["record_id_list"]
+    if not isinstance(ids, list) or not ids:
+        raise PayloadError("record_id_list must be a non-empty array")
+    if len(ids) > BATCH_LIMIT:
+        raise PayloadError("record_id_list exceeds the 20-record batch limit")
+    for rid in ids:
+        if not isinstance(rid, str) or not rid.startswith("rec"):
+            raise PayloadError(f"invalid record_id for delete: {rid!r}")
+    if len(set(ids)) != len(ids):
+        raise PayloadError("duplicate record_id in delete payload")
+
+
+def validate_archive_schema(fields: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
+    by_name = {f.get("name"): f for f in fields}
+    for name, expected_type in ARCHIVE_FIELD_TYPES.items():
+        field = by_name.get(name)
+        if field is None:
+            raise SchemaError(f"archive table is missing required field: {name}")
+        if field.get("type") != expected_type:
+            raise SchemaError(
+                f"archive field {name} type drift: expected {expected_type}, got {field.get('type')}"
+            )
+    reasons = {o.get("name") for o in (by_name["出池原因"].get("options") or []) if isinstance(o, dict)}
+    missing = set(OUT_POOL_STATUSES) - reasons
+    if missing:
+        raise SchemaError("出池原因 options drift; missing: " + ", ".join(sorted(missing)))
+    return by_name
+
+
+def archive_plan(
+    payload: dict[str, Any],
+    current: dict[str, dict[str, Any]],
+    *,
+    mmdd: str,
+    archive_schema: list[dict[str, Any]],
+    existing_names: Optional[set[str]] = None,
+    absent_rids: Optional[set[str]] = None,
+) -> dict[str, Any]:
+    """从本批写回内容里挑出注销/吊销，生成 03 待建 + 01 待删清单。"""
+    validate_archive_schema(archive_schema)
+    validate_payload(payload)
+    seen_names = {n.strip() for n in (existing_names or set()) if n and n.strip()}
+    absent = set(absent_rids or set())
+    creates: list[dict[str, Any]] = []
+    deletes: list[dict[str, Any]] = []
+    skipped: list[dict[str, Any]] = []
+    for rid, expected in payload["update_records"].items():
+        reason = archive_reason(expected.get("存续状态"))
+        if reason is None:
+            continue
+        if rid in absent:
+            # 批次跑完后该行已被人工删除（或已手工归档）：01 已无可删之物，
+            # 不重建、也不报错，只留痕。
+            skipped.append({"rid": rid, "name": None, "reason": "gone_from_pool"})
+            continue
+        record = current.get(rid)
+        if record is None:
+            raise VerificationError(f"{rid}: 待归档记录回读缺失，拒绝只删不建")
+        source = record["fields"]
+        actual_status = archive_reason(source.get("存续状态"))
+        if actual_status != reason:
+            raise ConflictError(
+                f"{rid}: 存续状态 {actual_status!r} != 写回值 {reason!r}；拒绝归档"
+            )
+        fields = build_archive_fields(source, reason=reason, mmdd=mmdd)
+        name = fields["债务人"]
+        if name in seen_names:
+            skipped.append({"rid": rid, "name": name, "reason": "already_in_archive"})
+            continue
+        creates.append({"rid": rid, "name": name, "reason": reason, "fields": fields})
+        deletes.append({"rid": rid, "name": name, "reason": reason})
+    return {
+        "creates": creates,
+        "deletes": deletes,
+        "skipped": skipped,
+        "mmdd": mmdd,
+        "count": len(creates),
+    }
+
+
+def validate_create_payload(payload: dict[str, Any]) -> None:
+    if not isinstance(payload, dict) or set(payload) != {"create_records"}:
+        raise PayloadError("create body must be exactly {create_records: [...]}")
+    records = payload["create_records"]
+    if not isinstance(records, list) or not records:
+        raise PayloadError("create_records must be a non-empty array")
+    if len(records) > 200:
+        raise PayloadError("create_records exceeds the 200-record hard limit")
+    for record in records:
+        if not isinstance(record, dict):
+            raise PayloadError("each create_records entry must be an object")
+        if "fields" in record:
+            # lark-cli 会把 {fields:{...}} 原样透传，不会展平；这里提前拦下。
+            raise PayloadError("create_records entries must be flat field maps, not {fields:{...}}")
+        unknown = set(record) - set(ARCHIVE_FIELD_TYPES)
+        if unknown:
+            raise PayloadError(f"non-whitelisted archive fields: {sorted(unknown)}")
+        if not cell_text(record.get("债务人")).strip():
+            raise PayloadError("create_records entry without 债务人 is refused")
+
+
+def build_create_payload(plan: dict[str, Any]) -> dict[str, Any]:
+    """03 的建记录请求体。lark-cli 的 +record-batch-create 接受 {create_records:[{...字段...}]}。"""
+    creates = plan.get("creates") or []
+    if not creates:
+        raise PayloadError("archive plan has nothing to create")
+    if len(creates) > 200:
+        raise PayloadError("archive create exceeds the 200-record hard limit")
+    records = []
+    for entry in creates:
+        fields = entry["fields"]
+        unknown = set(fields) - set(ARCHIVE_FIELD_TYPES)
+        if unknown:
+            raise PayloadError(f"non-whitelisted archive fields for {entry['rid']}: {unknown}")
+        records.append(dict(fields))
+    validate_create_payload({"create_records": records})
+    return {"create_records": records}
+
+
+def build_delete_payload(plan: dict[str, Any]) -> dict[str, Any]:
+    """01 的删记录请求体，只允许删除已在 03 建成功的 rid。"""
+    entries = plan.get("deletes") or []
+    if not entries:
+        raise PayloadError("archive plan has nothing to delete")
+    ids = [str(e["rid"]) for e in entries]
+    for rid in ids:
+        if not rid.startswith("rec"):
+            raise PayloadError(f"invalid record_id for archive delete: {rid!r}")
+    if len(set(ids)) != len(ids):
+        raise PayloadError("duplicate record_id in archive delete payload")
+    validate_delete_payload({"record_id_list": ids})
+    return {"record_id_list": ids}

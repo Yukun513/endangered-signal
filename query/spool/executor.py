@@ -13,6 +13,7 @@ from typing import Any, Callable, Optional
 from zoneinfo import ZoneInfo
 
 from .core import (
+    ARCHIVE_TABLE_ID,
     BASE_TOKEN,
     BASE_URL,
     BATCH_LIMIT,
@@ -25,17 +26,25 @@ from .core import (
     SelectionError,
     SpoolError,
     VerificationError,
+    archive_plan,
+    build_create_payload,
+    build_delete_payload,
     build_summary,
     canonical_json,
+    cell_text,
     compare_record,
     make_payload,
     prewrite_conflicts,
     record_from_get,
+    record_is_absent,
     records_from_page,
     schema_from_envelope,
     select_batch,
     sha256_json,
     split_payload,
+    validate_archive_schema,
+    validate_create_payload,
+    validate_delete_payload,
     validate_payload,
     validate_schema,
 )
@@ -118,6 +127,51 @@ def update_args(payload: dict[str, Any], store: RunStore, *, use_file: bool = Fa
     return [
         "base", "+record-batch-update", "--base-token", BASE_TOKEN, "--table-id", TABLE_ID,
         "--json", json_arg,
+    ]
+
+
+# --- 03 归档表的读写参数（2026-12-21）------------------------------------
+# 三条命令都显式带 --table-id，且写操作一律 use_file=True：
+# npm 的 lark-cli.cmd 会把 `^` 当转义符吃掉（实测 `x0.5^5d/60d` → `x0.55d`），
+# 只有把 JSON 落到文件再传 `@file` 才能保证信号明细原样入库。
+
+def archive_field_args() -> list[str]:
+    return ["base", "+field-list", "--base-token", BASE_TOKEN, "--table-id", ARCHIVE_TABLE_ID]
+
+
+def archive_list_args(offset: int) -> list[str]:
+    return [
+        "base", "+record-list", "--base-token", BASE_TOKEN, "--table-id", ARCHIVE_TABLE_ID,
+        "--limit", "200", "--offset", str(offset),
+    ]
+
+
+def archive_get_args(rid: str) -> list[str]:
+    return [
+        "base", "+record-get", "--base-token", BASE_TOKEN, "--table-id", ARCHIVE_TABLE_ID,
+        "--record-id", rid,
+    ]
+
+
+def archive_create_args(payload: dict[str, Any], store: RunStore) -> list[str]:
+    validate_create_payload(payload)
+    # lark-cli 的 --json @file 只接受「相对当前目录」的路径，而 run_lark 的 cwd
+    # 就是 store.run_dir，所以这里只能传文件名，不能传绝对路径。
+    filename = "archive-create.json"
+    write_json(store.run_dir / filename, payload)
+    return [
+        "base", "+record-batch-create", "--base-token", BASE_TOKEN,
+        "--table-id", ARCHIVE_TABLE_ID, "--json", "@" + filename,
+    ]
+
+
+def delete_args(payload: dict[str, Any], store: RunStore) -> list[str]:
+    validate_delete_payload(payload)
+    filename = "archive-delete.json"
+    write_json(store.run_dir / filename, payload)
+    return [
+        "base", "+record-delete", "--base-token", BASE_TOKEN, "--table-id", TABLE_ID,
+        "--json", "@" + filename,
     ]
 
 
@@ -222,7 +276,11 @@ def _load_pages(path: Path) -> list[dict[str, Any]]:
     return [value]
 
 
-LIVE_STATES = ("one_verified", "rest_written", "verified", "notified")
+LIVE_STATES = (
+    "one_verified", "rest_written", "verified", "notified",
+    # 归档发生在 verify 之后；这些状态同样代表「当天已真实写回 Base」。
+    "archiving", "archived", "archive_partial", "archive_done",
+)
 
 
 def _live_batches_today(workdir: Path, day: dt.date, exclude: str) -> list[str]:
@@ -341,7 +399,7 @@ def select_command(
         records: list[dict[str, Any]] = []
         for page in pages:
             records.extend(records_from_page(page))
-        selection = select_batch(records)
+        selection = select_batch(records, today=day)
         write_json(store.run_dir / "fields.json", fields_envelope)
         write_json(store.run_dir / "base_pages.json", pages)
         write_json(store.run_dir / "base_records.json", records)
@@ -410,13 +468,26 @@ def _get_current(
     dry_run: bool,
     runner: Optional[Callable[[list[str]], Any]],
     executable: Optional[str],
+    tolerate_missing: bool = False,
 ) -> dict[str, dict[str, Any]]:
     current = {}
     for item in batch:
-        envelope = invoke(
-            store, get_args(item["rid"]), dry_run=dry_run, runner=runner, executable=executable
+        try:
+            envelope = invoke(
+                store, get_args(item["rid"]), dry_run=dry_run, runner=runner, executable=executable
+            )
+        except LarkProcessError:
+            if not tolerate_missing:
+                raise
+            # 只读归档计划时容忍「这行已被删」：run_lark 把 exit!=0 一律当失败，
+            # 这里按 rid 记空，由 archive_plan 记成 gone_from_pool。
+            current[item["rid"]] = None  # type: ignore[assignment]
+            continue
+        current[item["rid"]] = (
+            None
+            if tolerate_missing and record_is_absent(envelope, item["rid"])
+            else record_from_get(envelope, expected_rid=item["rid"])
         )
-        current[item["rid"]] = record_from_get(envelope, expected_rid=item["rid"])
     return current
 
 
@@ -584,6 +655,190 @@ def write_rest_command(
         return {"ok": True, "count": len(rest["update_records"]), "ledger": ledger}
 
 
+def _archive_names(store: RunStore, *, runner: Optional[Callable[[list[str]], Any]], executable: Optional[str]) -> set[str]:
+    """03 现有债务人名单，用于「已在归档就不重复建」。"""
+    names: set[str] = set()
+    offset = 0
+    while True:
+        envelope = invoke(
+            store, archive_list_args(offset), dry_run=True, runner=runner, executable=executable
+        )
+        rows = records_from_page(envelope, require_ids=False)
+        for row in rows:
+            name = cell_text(row["fields"].get("债务人")).strip()
+            if name:
+                names.add(name)
+        if len(rows) < 200:
+            return names
+        offset += 200
+
+
+def archive_plan_command(
+    workdir: Path,
+    run_id: str,
+    *,
+    runner: Optional[Callable[[list[str]], Any]] = None,
+    executable: Optional[str] = None,
+) -> dict[str, Any]:
+    """只读：算出本批该移入 03 的注销/吊销清单，并落盘计划。"""
+    store = RunStore(workdir, run_id)
+    with store.operation():
+        manifest = store.manifest()
+        if manifest["state"] not in ("verified", "notified"):
+            raise StateError(f"archive-plan requires a sealed run, got {manifest['state']}")
+        if not (store.run_dir / "seal.json").exists():
+            raise StateError("archive-plan requires seal.json from a full readback")
+        payload = _verified_payload(store)
+        batch = read_json(store.run_dir / "batch.json")
+        current = _get_current(
+            store, batch, dry_run=False, runner=runner, executable=executable, tolerate_missing=True
+        )
+        absent = {rid for rid, row in current.items() if row is None}
+        current = {rid: row for rid, row in current.items() if row is not None}
+        schema_envelope = invoke(
+            store, archive_field_args(), dry_run=True, runner=runner, executable=executable
+        )
+        archive_schema = schema_from_envelope(schema_envelope)
+        existing = _archive_names(store, runner=runner, executable=executable)
+        plan = archive_plan(
+            payload,
+            current,
+            mmdd=manifest["run_date_mmdd"],
+            archive_schema=archive_schema,
+            existing_names=existing,
+            absent_rids=absent,
+        )
+        write_json(store.run_dir / "archive_plan.json", plan)
+        if not plan["creates"]:
+            return {"ok": True, "count": 0, "plan": plan, "next": None}
+        return {"ok": True, "count": plan["count"], "plan": plan, "next": "archive-write"}
+
+
+def archive_write_command(
+    workdir: Path,
+    run_id: str,
+    *,
+    live: bool = False,
+    runner: Optional[Callable[[list[str]], Any]] = None,
+    executable: Optional[str] = None,
+) -> dict[str, Any]:
+    """把注销/吊销建进 03（建成功并回读一致后，才允许 archive-purge 删 01）。"""
+    if not live:
+        raise StateError("archive-write requires --live after the scheduled task's standing authorization")
+    store = RunStore(workdir, run_id)
+    with store.operation():
+        manifest = store.manifest()
+        if manifest["state"] not in ("verified", "notified", "archiving"):
+            raise StateError(f"archive-write requires a sealed run, got {manifest['state']}")
+        plan_path = store.run_dir / "archive_plan.json"
+        if not plan_path.exists():
+            raise StateError("archive_plan.json missing; run archive-plan first")
+        plan = read_json(plan_path)
+        if not plan.get("creates"):
+            return {"ok": True, "created": 0, "skipped": len(plan.get("skipped") or [])}
+        store.set_state("archiving")
+        payload = build_create_payload(plan)
+        response = invoke(
+            store, archive_create_args(payload, store), live=True, runner=runner, executable=executable
+        )
+        _check_ignored(response)
+        write_json(store.run_dir / "archive_create_response.json", response)
+        created = _extract_created_ids(response)
+        if len(created) != len(plan["creates"]):
+            raise VerificationError(
+                f"archive create returned {len(created)} ids for {len(plan['creates'])} records"
+            )
+        rows = []
+        for entry, new_rid in zip(plan["creates"], created):
+            readback = invoke(
+                store, archive_get_args(new_rid), dry_run=True, runner=runner, executable=executable
+            )
+            actual = record_from_get(readback, expected_rid=new_rid)
+            mismatches = compare_record(entry["fields"], actual["fields"])
+            rows.append(
+                {"rid01": entry["rid"], "rid03": new_rid, "name": entry["name"],
+                 "reason": entry["reason"], "ok": not mismatches, "mismatches": mismatches}
+            )
+        write_json(store.run_dir / "archive_verification.json", {"rows": rows})
+        if not all(r["ok"] for r in rows):
+            store.set_state("archive_partial")
+            raise VerificationError("archive readback mismatch; 01 未删除，见 archive_verification.json")
+        store.set_state("archived", archive_count=len(rows))
+        return {"ok": True, "created": len(rows), "rows": rows}
+
+
+def _extract_created_ids(envelope: dict[str, Any]) -> list[str]:
+    data = envelope.get("data")
+    if not isinstance(data, dict):
+        raise SchemaError("batch-create response has no data object")
+    for key in ("record_id_list", "record_ids", "ids"):
+        ids = data.get(key)
+        if isinstance(ids, list) and ids and all(isinstance(i, str) for i in ids):
+            return ids
+    api = data.get("api")
+    if isinstance(api, list):
+        for step in api:
+            body = step.get("body") if isinstance(step, dict) else None
+            if isinstance(body, dict):
+                records = body.get("records")
+                if isinstance(records, list):
+                    got = [
+                        r.get("record_id") or r.get("id")
+                        for r in records if isinstance(r, dict)
+                    ]
+                    if got and all(got):
+                        return got
+    records = data.get("records")
+    if isinstance(records, list):
+        got = [r.get("record_id") or r.get("id") for r in records if isinstance(r, dict)]
+        if got and all(got):
+            return got
+    raise SchemaError("batch-create response did not expose created record ids")
+
+
+def archive_purge_command(
+    workdir: Path,
+    run_id: str,
+    *,
+    live: bool = False,
+    runner: Optional[Callable[[list[str]], Any]] = None,
+    executable: Optional[str] = None,
+) -> dict[str, Any]:
+    """删掉 01 里已被 03 成功归档的记录；前置条件全部不满足就拒绝。"""
+    if not live:
+        raise StateError("archive-purge requires --live after the scheduled task's standing authorization")
+    store = RunStore(workdir, run_id)
+    with store.operation():
+        manifest = store.manifest()
+        if manifest["state"] != "archived":
+            raise StateError(f"archive-purge requires archived state, got {manifest['state']}")
+        plan = read_json(store.run_dir / "archive_plan.json")
+        verification = read_json(store.run_dir / "archive_verification.json")
+        ok_rows = [r for r in verification["rows"] if r.get("ok")]
+        if len(ok_rows) != len(plan["creates"]):
+            raise StateError("03 未全部建成功，拒绝删 01")
+        by_rid = {r["rid01"]: r for r in ok_rows}
+        entries = [{"rid": e["rid"], "name": e["name"]} for e in plan["deletes"] if e["rid"] in by_rid]
+        if not entries:
+            raise StateError("no deletable records in archive plan")
+        # 删前逐条确认 01 仍是注销/吊销，避免删掉已被他人改回存续的记录
+        for entry in entries:
+            envelope = invoke(
+                store, get_args(entry["rid"]), dry_run=True, runner=runner, executable=executable
+            )
+            actual = record_from_get(envelope, expected_rid=entry["rid"])
+            status = cell_text(actual["fields"].get("存续状态")).strip()
+            if status not in ("注销", "吊销"):
+                raise ConflictError(f"{entry['name']}({entry['rid']}) 存续状态已变为 {status!r}，拒绝删除")
+        payload = build_delete_payload({"deletes": entries})
+        response = invoke(
+            store, delete_args(payload, store), live=True, runner=runner, executable=executable
+        )
+        write_json(store.run_dir / "archive_delete_response.json", response)
+        store.set_state("archive_done", archived=len(entries))
+        return {"ok": True, "deleted": len(entries), "names": [e["name"] for e in entries]}
+
+
 def verify_command(
     workdir: Path,
     run_id: str,
@@ -726,9 +981,26 @@ def merge_banner_command(
         if len(matches) != 1:
             raise QccDataError(f"expected one QCC result for {rid}")
         row = matches[0]
-        if row.get("selected_keyno") != keyno or not isinstance(row.get("firm"), dict) or row["firm"].get("keyno") != keyno:
-            raise QccDataError(f"banner keyNo does not match strict binding for {rid}")
         banner = read_json(banner_file)
+        # 2026-12-10 合并采集：页面捕获文件可以同时带 `firm`（本页面 __INITIAL_STATE__ 抽出的
+        # 公司数据）。带 firm 时用它补全/覆盖行内 firm，省掉单独一次 firm fetch 请求。
+        page_firm = banner.get("firm") if isinstance(banner, dict) else None
+        if isinstance(page_firm, dict):
+            if page_firm.get("keyno") != keyno:
+                raise QccDataError(f"page capture keyNo does not match strict binding for {rid}")
+        else:
+            page_firm = None
+        bound = row.get("firm") if isinstance(row.get("firm"), dict) else page_firm
+        if row.get("selected_keyno") != keyno or not isinstance(bound, dict) or bound.get("keyno") != keyno:
+            raise QccDataError(f"banner keyNo does not match strict binding for {rid}")
+        if page_firm is not None:
+            if bound is not page_firm and bound.get("name") != page_firm.get("name"):
+                raise QccDataError(f"page capture name differs from the bound firm for {rid}")
+            row["firm"] = page_firm
+        if isinstance(banner, dict) and "firm" in banner:
+            banner = {k: v for k, v in banner.items() if k != "firm"}
+            if banner.get("n") is None:
+                banner = None
         if banner is not None:
             if not isinstance(banner, dict):
                 raise QccDataError("banner must be an object or null")
@@ -736,7 +1008,65 @@ def merge_banner_command(
                 raise QccDataError("banner page keyNo differs from the bound firm keyNo")
         row["banner"] = banner
         write_json(store.run_dir / "qcc_results.json", results)
-        return {"ok": True, "rid": rid, "keyno": keyno, "banner_present": banner is not None}
+        return {
+            "ok": True,
+            "rid": rid,
+            "keyno": keyno,
+            "banner_present": banner is not None,
+            "firm_from_page": page_firm is not None,
+        }
+
+
+def banner_pending_command(workdir: Path, run_id: str) -> dict[str, Any]:
+    """Read-only resume list: which bound firms still need a banner round-trip.
+
+    2026-12-09 限频事故的续点来源。已 merge 过的行一定有 `banner` 键（哪怕值是 null，
+    表示「页面确实没有估值」），所以键是否存在能区分「查过没有估值」与「还没查」。
+    """
+    store = RunStore(workdir, run_id)
+    manifest = store.manifest()
+    if manifest["state"] != "selected":
+        raise StateError(f"banner resume requires selected state, got {manifest['state']}")
+    source = store.run_dir / "qcc_results.json"
+    if not source.exists():
+        source = store.run_dir / "qcc_state.json"
+    results = read_json(source) if source.exists() else []
+    if isinstance(results, dict) and isinstance(results.get("results"), list):
+        results = results["results"]
+    if not isinstance(results, list):
+        raise QccDataError("qcc_results.json must contain a result array")
+    pending: list[dict[str, Any]] = []
+    merged = 0
+    not_bound: list[dict[str, Any]] = []
+    for row in results:
+        if not isinstance(row, dict):
+            continue
+        rid = row.get("rid")
+        keyno = row.get("selected_keyno")
+        firm = row.get("firm")
+        if "banner" in row:
+            merged += 1
+            continue
+        # 2026-12-10 两请求模式：searchOnly 采集的行还没有 firm，只要有 selected_keyno
+        # 就算「已绑定、待页面捕获」；老模式仍要求 firm.keyno 与绑定一致。
+        firm_ok = isinstance(firm, dict) and firm.get("keyno") == keyno if firm is not None else row.get("needs_page") is True
+        if rid and keyno and firm_ok:
+            pending.append({"idx": row.get("idx"), "rid": rid, "name": row.get("name"), "keyno": keyno})
+        else:
+            not_bound.append({"idx": row.get("idx"), "rid": rid, "reason": row.get("review_reason") or "not_bound"})
+    result = {
+        "ok": True,
+        "run_id": run_id,
+        "state": manifest["state"],
+        "pending_count": len(pending),
+        "merged_count": merged,
+        "not_bound_count": len(not_bound),
+        "pending": pending,
+        "not_bound": not_bound,
+        "next": "collect pending banners then merge-banner each" if pending else "normalize",
+    }
+    write_json(store.run_dir / "banner-pending.json", result)
+    return result
 
 
 def notify_command(
@@ -752,12 +1082,23 @@ def notify_command(
     with store.operation():
         manifest = store.manifest()
         if manifest["state"] == "no_work":
-            message = f"【信号池查数】run={run_id}：实时Base无待查记录，本批未写入。Base：{BASE_URL}"
+            selection = manifest.get("selection") or {}
+            skipped = selection.get("review_skipped") or 0
+            tail = f"另有 {skipped} 家已标待复核，按规则不再重复查询。" if skipped else ""
+            message = f"【信号池查数】run={run_id}：实时Base无待查记录，本批未写入。{tail}Base：{BASE_URL}"
         else:
-            if manifest["state"] not in ("verified", "notified") or not (store.run_dir / "seal.json").exists():
+            # 归档（archive-plan/write/purge）会在 verify 之后推进状态，
+            # 因此这里认的是「seal.json 仍在」而不是某个单点状态名。
+            sealed_states = (
+                "verified", "notified", "archiving", "archived",
+                "archive_partial", "archive_done",
+            )
+            if manifest["state"] not in sealed_states or not (store.run_dir / "seal.json").exists():
                 raise StateError("success notification requires a sealed full readback")
             preview = read_json(store.run_dir / "preview.json")
-            message = build_summary(preview, manifest["selection"])
+            message = build_summary(
+                preview, manifest["selection"], archived=int(manifest.get("archived") or 0)
+            )
         write_json(store.run_dir / "notification_preview.json", {"to": USER_ID, "text": message})
         if dry_run:
             return {"ok": True, "dry_run": True, "message": message, "sent": False}

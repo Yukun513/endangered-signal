@@ -24,6 +24,16 @@ credentials*
 *.pem
 *.key
 
+# ---- 票交所月度原始数据（含抓取 cookie/响应头、PDF 与解析中间件）----
+piaojiao/
+
+# ---- 旧交付包与历史 handoff（内容已被当前工作区覆盖）----
+handoff-*/
+*.zip
+
+# ---- 本机 DSH 配置备份（与项目无关，只在本机有意义）----
+ops/profile-backup-*/
+
 # ---- 测试证据产物（每次跑测试自动重新生成，不入库）----
 query/tests/evidence/
 weekly/tests/evidence/
