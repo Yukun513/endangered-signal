@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import os
 import re
 import subprocess
@@ -38,7 +39,22 @@ STATE_DIR = BASE_DIR / "state"
 LIST_HISTORY_FILE = "list_history.json"
 EVIDENCE_HISTORY_FILE = "evidence_history.json"
 NEWS_HISTORY_FILE = "news_history.json"
+# 2026-12-09 用户定版：违约证据列每期都写全，不再压成「证据同上期，明细见 Base」。
+# 读者拿到的是单独一期文档，看不到"上期"；一句「同上期」等于把该列留空。
+# 常量保留仅作历史文案识别，渲染层不再使用。
 STALE_EVIDENCE_NOTE = "证据同上期，明细见 Base"
+# 2026-12-03 定版：上期对比基线以「上一次真正发给用户的稿件」为准（last_sent.json），
+# 不再按周取历史——同周重发（--r2）时历史只提交第一次，会把没人看过的草稿当上期。
+LAST_SENT_FILE = "last_sent.json"
+# 2026-12-08 新增：项目资料索引（台账项目 + 【1、项目信息】文件夹），由 project_index.py 离线抓取。
+# 用它回答「名单里这家公司我们以前是不是做过」，只读缓存、出报告时不打飞书；结果只喂正文那节，不进附录。
+PROJECT_INDEX_FILE = "project_index.json"
+# 排序第四轴（新鲜度）：把本周真发生的变化推上来，让长期无变化的常驻行沉下去。
+# 2026-12-07 定版：总分尺度改为 0–100，bonus 按同比例放大 10 倍（等效强度不变）。
+FRESH_SIGNAL_BONUS = 4.0      # 本期新查核且带司法信号
+EVIDENCE_CHANGED_BONUS = 3.0  # 本期证据/标签有变化
+STALE_PENALTIES = ((5, 5.0), (3, 3.0))  # 连续在榜且无变化：≥5 期 −5、≥3 期 −3
+REVIEW_WINDOW_DAYS = 6        # 本期窗口：含当日回溯 7 天
 # 计划触发槽位：周四 16:00（Asia/Shanghai）。落在容差窗口内才视为计划任务；
 # 其他时刻执行（例如界面上的「立即运行」）视为一次性手动运行，使用独立账本，
 # 不占用当周，也不推进名单/证据/结论三份历史，因而不影响既定的自动化任务。
@@ -53,8 +69,55 @@ TZ_NAME = "Asia/Shanghai"
 TZ = timezone(timedelta(hours=8), name=TZ_NAME)
 ORIGIN = datetime(2026, 10, 24, tzinfo=TZ)
 PAGE_SIZE = 200
-MAX_ROWS = 7
+# 2026-12-07 定版：名单 10 行，由「在跟行 + 本期新面孔」组成，不允许一周一周复读同一批。
+MAX_ROWS = 10
+NEW_FACE_SLOTS = 3      # 每期至少换进 3 行新面孔
+# 冷却期 6 期，不是 2 期。2 期会退化成「同一批人进进出出」：第 N 期落榜的 3 家，
+# 第 N+1、N+2 期被冷却挡住，第 N+3 期又能当新面孔回来，于是名单在第 N、N+1、N+2
+# 三套之间无限循环——表面上每周都换人，实际读者看到的是同一批面孔来回横跳。
+# 顺序模拟 8 期：冷却 2 期只产出 5 种名单组合、累计 16 家企业；冷却 6 期产出 8 种、
+# 累计 30 家。冷却期至少要大于「一轮轮换的周数」，否则永远在闭环里打转。
+NEW_FACE_COOLDOWN = 6
+NEW_FACE_TAG = "（本期新面孔）"
+# 2026-12-09 定版（用户要求）：界面上点「立即运行」只是预览，不推进对比基线，
+# 所以私聊里必须能一眼看出这不是周四那一版，否则用户会以为本周周报已经发过。
+PREVIEW_PREFIX = "【预览·不动名单】"
+# 2026-12-07 用户定版「3 集团行 + 7 公司行」：集团行上限 3。集团行是聚合信号，
+# 一行代表 20–30 家成员，超过 3 行就会把可联系的单家主体挤出名单。
+GROUP_ROW_CAP = 3
+# 2026-12-09 定版：观察行上限从 8 提到 10。破产申请这类「直接推翻可触达」的硬事实
+# 排在存疑行前面，不能再被前面几条挤掉——一条观察行换来的是一次白跑，宁可多两行。
+MAX_OBSERVATIONS = 10
+# 2026-12-07 用户定版「零司法信号不进名单」：被执行/终本/失信/限高四项全 0 的候选，
+# 光靠资产分＋票交所逾期就能排进前十。但零诉讼不是预重整窗口——商票刚逾期、还没进入
+# 司法程序，这时候去谈预重整没有着力点。这类一律转「名单外重点观察」，
+# 等真出现司法信号再自动回到名单。门槛按原始司法点数判，不看软饱和后的占比。
+JUDICIAL_GATE = 0.0
+# 2026-12-09 用户定版「纳入」：查核记录里「破产申请 N 起」且 N>0 的，不再按「可触达」列名。
+# 「可触达」的前提是还没进破产程序——破产一旦受理，谈的对手变成管理人、处置节奏由法院和
+# 债权人会议决定，这时候按普通债权上门谈是白跑。只报数不下结论：页面写的是「破产申请」，
+# 不是「已受理」，所以口径是先核破产审查案号与受理裁定，已受理的转程序内跟踪。
+BANKRUPTCY_RE = re.compile(r"破产(?:申请|审查案件|案件|审查)\s*[:：]?\s*(\d+)")
 TIERS = ["T1", "T2", "T3", "T4", "T5"]
+# 2026-12-07 定版：总分 = 100 × (信号新鲜度×0.30 + 资产体量×0.35 + 司法压力×0.35)。
+# 三项各自归一化到 0~1 后加权求和，分数连续可比；旧口径是字典序逐轴 PK，
+# 第一轴（衰减分）几乎处处相等，后两轴根本没有机会生效。
+TOTAL_WEIGHTS = (0.30, 0.35, 0.35)
+TIER_VALUE = {"T1": 1.0, "T2": 0.8, "T3": 0.6, "T4": 0.4, "T5": 0.2}
+# 待评档：未查核 ≠ 无资产，但也不能压过任何已核档，故取在 T5(0.2) 与 T4(0.4) 之间。
+PENDING_TIER_VALUE = 0.35
+# 司法压力软饱和：x/(x+K)。用 x 而非 log10(x) 是因为 log 会把头部全部顶到 1.0，
+# 执29终144失29限218 与 执14终68失26限142 就再也分不出高低。
+JUDICIAL_K = 100.0
+JUDICIAL_WEIGHTS = {"executed": 2.0, "finished": 1.0, "dishonest": 4.0, "limited": 0.3}
+# 司法标签的计数写法固定为「执x12／终x3／失x0／限x5」。分隔符可能写成半角 x、大写 X
+# 或全角 ×（从企查查页面复制时三种都见过），三种都认。但分隔符必须存在——
+# 放开成「执12」会把正文散段里的历史口径（如「执行中案件执25」）误读成当期压力。
+JUDICIAL_SEP = "[xX×]"
+JUDICIAL_ANY_RE = "[执终失限][xX×][0-9]+"
+# 「写了数字却对不上标准写法」的嫌疑：用来把「解析失败悄悄变成 0 司法压力」
+# 暴露成报告里的一行，而不是无声降分。
+JUDICIAL_SUSPICIOUS_RE = "[执终失限][^xX×0-9]{0,3}[0-9]+"
 WIN_W = {"可触达": 1.0, "疑似关闭": 0.5, "待核实": 0.5, "已关闭": 0.0}
 GROUP_MARKS = [
     ("白盐系", "白盐"),
@@ -154,6 +217,23 @@ class Report:
     stale_rows: int = 0
     news_items: dict[str, str] = field(default_factory=dict)
     suppressed_news: set[str] = field(default_factory=set)
+    # 2026-12-03 新增：本期变化模型（变化优先，快照其次）
+    delta: dict[str, Any] = field(default_factory=dict)
+    short_mode: bool = False
+    reviewed_this_week: list[dict[str, str]] = field(default_factory=list)
+    prior_document_url: str = ""
+    digests: dict[str, dict[str, Any]] = field(default_factory=dict)
+    evidence_map: dict[str, str] = field(default_factory=dict)
+    new_signal_rows: list[dict[str, Any]] = field(default_factory=list)
+    # 2026-12-07 新增：司法标签写了数字却解析不出来的企业。它们会被当成 0 司法压力，
+    # 属于「无声降分」，必须在报告里露出来，否则没人知道自己的数据格式没被认。
+    unparsed_judicial: list[str] = field(default_factory=list)
+    # 2026-12-08 新增：名单里此前做过项目的企业（台账登记过、云文档里有旧卷）。
+    # 只作为附录提示「不是新客户」，不代表旧项目的债权状态今天仍然成立。
+    prior_projects: list[dict[str, Any]] = field(default_factory=list)
+    # 2026-12-10 新增：名单里的房企要回答「他爹是谁」「开发过什么」（余总 12-09 要求）。
+    # 事实来自企查查实控人/股东/国有土地受让，预先核对进 state/realestate_facts.json。
+    realestate: list[dict[str, Any]] = field(default_factory=list)
     xml: str = ""
     summary: str = ""
 
@@ -294,19 +374,160 @@ def decayed_parts(record: dict[str, Any]) -> tuple[str | None, int | None, int |
     return match.group(1), int(match.group(2)), max(int(half_life.group(1)), 1)
 
 
+def decay_date(record: dict[str, Any], as_of: datetime) -> date | None:
+    """衰减起点：优先「查核日期」，没有才退回「信号日期」。
+
+    2026-12-07 用户定版：按查核日期算，不按入池时间，也不按信号日期。
+    原因：票交所月榜是月更，同一批 236 家企业的信号日期全都写成发布日
+    （202610 月榜 → 一律 11-13），衰减速度完全相同、横向差值为零，
+    等于每周只做一个无差别折扣；查核日期是我们真正「碰过这家企业」的日子，
+    才反映信息的新鲜度。
+
+    两项都没有时返回 None —— 调用方按「无衰减依据」处理，不猜。
+    """
+    for field in ("查核日期", "信号日期"):
+        parsed = parse_date_value(record.get(field), as_of)
+        if parsed:
+            return parsed
+    return None
+
+
 def decayed_score(record: dict[str, Any], as_of: datetime) -> float:
     stored = record.get("综合分")
     stored = float(stored) if isinstance(stored, (int, float)) else -1.0
     _, base, half_life = decayed_parts(record)
     if base is None or half_life is None:
         return stored
-    parsed = parse_date_value(record.get("信号日期"), as_of)
+    parsed = decay_date(record, as_of)
     if not parsed:
         return stored
     days = (as_of.date() - parsed).days
     window = text(record.get("窗口状态"))
     coefficient = next((v for key, v in WIN_W.items() if key in window), 1.0)
     return round(min(base * 0.5 ** (max(days, 0) / half_life), 40) * coefficient, 1)
+
+
+def signal_component(record: dict[str, Any], as_of: datetime) -> float:
+    """S 信号新鲜度 0~1：按「查核日期」衰减，只算衰减与窗口状态，不含基础分。
+
+    基础分在全库里几乎恒为 10（380 条里 342 条是 10），把它算进来会让
+    「信号强度」这一轴退化成纯时钟，所以这里只保留真正会变的部分。
+
+    衰减起点用查核日期而不是信号日期：月榜信号日期是批量发布的同一个日子，
+    用它等于给全库打同一个折扣，排不出先后（见 decay_date 的说明）。
+    """
+    _, base, half_life = decayed_parts(record)
+    if base is None or half_life is None:
+        return 0.0
+    parsed = decay_date(record, as_of)
+    if not parsed:
+        return 0.0
+    days = max((as_of.date() - parsed).days, 0)
+    window = text(record.get("窗口状态"))
+    coefficient = next((v for key, v in WIN_W.items() if key in window), 1.0)
+    return (0.5 ** (days / half_life)) * coefficient
+
+
+def asset_component(record: dict[str, Any]) -> float:
+    """A 资产体量 0~1：价值档为主（权重 0.75），对数量级做档内微调（权重 0.25）。
+
+    旧口径里「价值档」的 x2.0/x1.6/x1.3/x1.0/x0.5 乘数从未参与过分计算，
+    只在同分时当排序标记用；这里把它变成真正的第一序分量。
+    """
+    current = tier(record)
+    if current is None and not estimate_for_sort(record) and not record.get("财产线索数"):
+        return 0.0  # 完全没有资产线索：不给分，避免「待评」变成兜底加分项
+    rank_value = TIER_VALUE.get(current, PENDING_TIER_VALUE if current is None else 0.0)
+    estimate = estimate_for_sort(record) or 0.0
+    magnitude = min(math.log10(estimate + 1) / 4.0, 1.0)
+    return 0.75 * rank_value + 0.25 * magnitude
+
+
+def judicial_points(record: dict[str, Any]) -> float:
+    """司法压力原始分：失信最重（4.0），限高最轻（0.3，它是结果不是原因）。"""
+    counts = judicial_counts(record)
+    return sum(JUDICIAL_WEIGHTS[key] * counts.get(key, 0) for key in JUDICIAL_WEIGHTS)
+
+
+def judicial_component(points: float) -> float:
+    """J 司法压力 0~1：软饱和，越往上越难加分，但永不封顶。"""
+    return points / (points + JUDICIAL_K) if points > 0 else 0.0
+
+
+def has_judicial_numbers(record: dict[str, Any]) -> bool:
+    """司法标签里是否有可解析的四项计数（执x/终x/失x/限x）。
+
+    缺字段不是 0：只写了「现存无执行中案件」这类定性话术的记录，
+    我们并不知道终本/失信/限高是多少，不能当零司法信号处理。
+    """
+    return bool(re.search(JUDICIAL_ANY_RE, text(record.get("司法标签"))))
+
+
+def unparsed_judicial_records(records: Sequence[dict[str, Any]]) -> list[str]:
+    """司法标签写了数字、但对不上标准写法，因而被当成 0 司法压力的那些企业。
+
+    这是「无声降分」的守门人：解析失败不会报错，只会让这家企业的司法压力变成 0、
+    排名悄悄往后掉。周报把这类记录数量印在「已知局限」里，让数据格式问题浮到纸面上。
+    """
+    flags: list[str] = []
+    for record in records:
+        raw = text(record.get("司法标签"))
+        if has_judicial_numbers(record):
+            continue
+        if re.search(JUDICIAL_SUSPICIOUS_RE, raw):
+            flags.append(rec_name(record))
+    return flags
+
+
+def is_known_zero_judicial(record: dict[str, Any]) -> bool:
+    """已核实且确实零司法信号：四项计数都有、且加权点数 ≤ JUDICIAL_GATE。"""
+    return has_judicial_numbers(record) and judicial_points(record) <= JUDICIAL_GATE
+
+
+def score_components(record: dict[str, Any], as_of: datetime) -> tuple[float, float, float]:
+    """返回 (S 新鲜度, A 资产, J 司法)，三项都是 0~1。"""
+    return (
+        signal_component(record, as_of),
+        asset_component(record),
+        judicial_component(judicial_points(record)),
+    )
+
+
+def weighted_total(signal: float, asset: float, judicial: float) -> float:
+    """三项加权求和并放大到 0~100。"""
+    return round(
+        100.0
+        * (
+            TOTAL_WEIGHTS[0] * signal
+            + TOTAL_WEIGHTS[1] * asset
+            + TOTAL_WEIGHTS[2] * judicial
+        ),
+        1,
+    )
+
+
+def total_score(record: dict[str, Any], as_of: datetime) -> float:
+    return weighted_total(*score_components(record, as_of))
+
+
+def group_components(
+    members: Sequence[dict[str, Any]], as_of: datetime
+) -> tuple[float, float, float]:
+    """集团聚合：新鲜度与资产取最强成员，司法压力对全组求和后软饱和。
+
+    司法取「求和」而非「取最大」，因为集团风险是成员累加的——
+    20 家成员各背 5 条被执行，整体压力远大于 1 家背 100 条。
+    """
+    if not members:
+        return 0.0, 0.0, 0.0
+    signal = max(signal_component(r, as_of) for r in members)
+    asset = max(asset_component(r) for r in members)
+    judicial = judicial_component(sum(judicial_points(r) for r in members))
+    return signal, asset, judicial
+
+
+def group_total_score(members: Sequence[dict[str, Any]], as_of: datetime) -> float:
+    return weighted_total(*group_components(members, as_of))
 
 
 def tier(record: dict[str, Any]) -> str | None:
@@ -340,13 +561,14 @@ def old_rank(record: dict[str, Any]) -> int:
     return int(match.group(1)) if match else 99
 
 
-def rank_record(record: dict[str, Any], as_of: datetime) -> tuple[Any, ...]:
-    return (
-        decayed_score(record, as_of),
-        value_key(record),
-        signal_date(record),
-        -old_rank(record),
-    )
+def rank_record(record: dict[str, Any], as_of: datetime) -> float:
+    """单一浮点总分 0~100：新鲜度、资产体量、司法压力加权求和，连续可比。
+
+    旧口径返回元组 `(decayed_score, value_key, signal_date, -old_rank)` 做字典序比较，
+    而 decayed_score 在全库里大面积并列（曾有 234 家同时 7.9），
+    于是名单实际由静态字段「重信号序第N」决定，导致连续多期不变。
+    """
+    return total_score(record, as_of)
 
 
 def is_flagged(record: dict[str, Any]) -> bool:
@@ -357,15 +579,145 @@ def flag_reasons(record: dict[str, Any]) -> str:
     hits = [p for p in FLAG_PATTERNS if p in follow(record)]
     categories = []
     for pattern in hits:
-        category = {
-            "疑似关联方": "线索规模与体量明显不符（疑似属关联企业资产），构成待复核",
-            "构成复核": "线索规模与体量明显不符（疑似属关联企业资产），构成待复核",
-            "重算分数": "信号分数重算中（需核对历史执行案件金额）",
-            "重算完成前": "信号分数重算中（需核对历史执行案件金额）",
-        }.get(pattern, pattern)
+        if pattern in ("疑似关联方", "构成复核"):
+            category = f"页面口径与自有标的对不上（{ownership_short(record)}）"
+        else:
+            category = {
+                "重算分数": "信号分数重算中（需核对历史执行案件金额）",
+                "重算完成前": "信号分数重算中（需核对历史执行案件金额）",
+            }.get(pattern, pattern)
         if category not in categories:
             categories.append(category)
     return "、".join(categories) or "复核中"
+
+
+# --- 资产权属口径（2026-12-09 新增）------------------------------------------
+# 企查查页面的「财产线索 N 条／预估 X 亿」是聚合展示口径：股东注入的资产、
+# 集团关联方、项目公司的财产会被一起算到这家公司名下。原本文案只写
+# 「线索规模与体量明显不符」，读者看不出不符在哪、差多少，这里把两侧数字摆出来。
+
+OWN_AMOUNT_LABELS = (
+    ("executed", "被执行总金额", "被执行"),
+    ("finished", "终本标的总额", "终本"),
+    ("dishonest", "失信", "失信"),
+    ("limited", "限高", "限高"),
+)
+
+
+def _to_wan(number: str, unit: str) -> float:
+    """统一换算成「万元」，便于跨记录比较与求和。"""
+    value = float(number)
+    return value * 10000.0 if unit == "亿" else value
+
+
+def _fmt_wan(wan: float) -> str:
+    if wan >= 10000:
+        return f"{(wan / 10000):.2f}".rstrip("0").rstrip(".") + " 亿"
+    return f"{wan:.2f}".rstrip("0").rstrip(".") + " 万"
+
+
+def _own_amounts(record: dict[str, Any]) -> dict[str, float]:
+    """从跟进记录抽取「自有司法标的」金额（万元）。
+
+    只认带金额单位的写法：「被执行总金额965.83万」「限高1066.60万」这类；
+    「失信273条」这种只有条数没有金额的跳过，不猜。
+    """
+    raw = follow(record)
+    amounts: dict[str, float] = {}
+    for key, label, _ in OWN_AMOUNT_LABELS:
+        match = re.search(rf"{label}([\d.]+)\s*(亿|万)", raw)
+        if match:
+            amounts[key] = _to_wan(match.group(1), match.group(2))
+    return amounts
+
+
+def _shareholders(record: dict[str, Any], limit: int = 2) -> list[str]:
+    """抽股东名。城投平台与房企项目公司的资产归属，靠这一条判断。"""
+    match = re.search(r"股东：([^。\n]{2,120})", follow(record))
+    if not match:
+        return []
+    names: list[str] = []
+    for part in re.split(r"[；;]", match.group(1)):
+        name = re.split(r"[（(]", part)[0].strip()
+        name = re.sub(r"[\d.]+%.*$", "", name).strip(" ，,、")
+        if name and "未渲染" not in name and "页面" not in name and name not in names:
+            names.append(name)
+    return names[:limit]
+
+
+def _page_text(note: dict[str, Any]) -> str:
+    parts = []
+    if note["clues"]:
+        parts.append("999+ 条线索" if note["clues"] >= 999 else f"{note['clues']} 条线索")
+    if note["value"]:
+        suffix = "+" if note["value"] >= 9999 else ""
+        parts.append(f"预估 {note['value']:g}{suffix} 亿")
+    return "、".join(parts) or "未登记线索"
+
+
+def ownership_note(record: dict[str, Any]) -> dict[str, Any]:
+    """拆开「页面口径」与「自有口径」，供存疑文案与附录F共用。"""
+    clues = record.get("财产线索数")
+    value = record.get("预估价值(亿)")
+    counts = judicial_counts(record)
+    amounts = _own_amounts(record)
+    own_wan = sum(amounts.values()) if amounts else None
+    page_wan = float(value) * 10000.0 if isinstance(value, (int, float)) and value else None
+    gap_orders = None
+    if page_wan and own_wan:
+        ratio = page_wan / own_wan
+        if ratio >= 10:
+            gap_orders = int(math.floor(math.log10(ratio)))
+    capital = re.search(r"注册资本([\d.]+)\s*(亿|万)", follow(record))
+    staff = re.search(r"(?:员工|参保)(\d+)\s*人", follow(record))
+    return {
+        "clues": int(clues) if isinstance(clues, (int, float)) and clues else None,
+        "value": float(value) if isinstance(value, (int, float)) and value else None,
+        "marks": "/".join(f"{label}{counts.get(key, 0)}" for key, _, label in OWN_AMOUNT_LABELS),
+        "any_judicial": any(counts.values()),
+        "own_wan": own_wan,
+        "own_text": _fmt_wan(own_wan) if own_wan else None,
+        "own_fields": "、".join(label for key, _, label in OWN_AMOUNT_LABELS if key in amounts),
+        "gap_orders": gap_orders,
+        "capital": f"{capital.group(1)} {capital.group(2)}" if capital else None,
+        "staff": int(staff.group(1)) if staff else None,
+        "owners": _shareholders(record),
+    }
+
+
+def ownership_short(record: dict[str, Any]) -> str:
+    """观察行用：页面那个数 vs 它自己名下查得到的数，两者并排。"""
+    note = ownership_note(record)
+    if note["own_wan"]:
+        own = f"自有{note['own_fields']}合计 {note['own_text']}"
+    else:
+        own = f"自有司法标的 {note['marks']}"
+    return f"页面 {_page_text(note)}；{own}"
+
+
+def ownership_detail(record: dict[str, Any]) -> str:
+    """附录F 用：把两侧数字、差多少、股东是谁一次写全。"""
+    note = ownership_note(record)
+    page = _page_text(note)
+    if note["own_wan"]:
+        detail = f"页面 {page}，自有{note['own_fields']}合计 {note['own_text']}（{note['marks']}）"
+        if note["gap_orders"]:
+            detail += f"，差 {note['gap_orders']} 个数量级"
+    else:
+        if note["any_judicial"]:
+            detail = f"页面 {page}，自有司法标的 {note['marks']}（有记录，但页面未给金额）"
+        else:
+            detail = f"页面 {page}，自有司法标的 {note['marks']}——一份可执行的记录都没有"
+    extras = []
+    if note["capital"]:
+        extras.append(f"注册资本 {note['capital']}")
+    if note["staff"] is not None:
+        extras.append(f"员工 {note['staff']} 人")
+    if note["owners"]:
+        extras.append(f"股东 {'、'.join(note['owners'])}")
+    if extras:
+        detail += "；" + "，".join(extras)
+    return detail
 
 
 def asset_text(record: dict[str, Any]) -> str:
@@ -407,16 +759,55 @@ def short_asset_text(record: dict[str, Any], *, prefix: str = "名下") -> str:
     return result
 
 
+_CN_NUM = {2: "两", 3: "三", 4: "四", 5: "五", 6: "六", 7: "七", 8: "八", 9: "九", 10: "十"}
+
+
+def _piaojiao_months(record: dict[str, Any]) -> list[str]:
+    """票交所月榜在榜月份（YYYYMM 升序）：案号首月 + 备注里的连续在榜/上期在榜/更名在榜记录。"""
+    notes = follow(record)
+    months: set[str] = set()
+    match = re.search(r"票交所(\d{6})", text(record.get("案号")))
+    if match:
+        months.add(match.group(1))
+    months.update(re.findall(r"(?<!\d)(\d{6})月榜连续在榜", notes))
+    months.update(re.findall(r"上期\((\d{6})\)月榜在榜", notes))
+    months.update(re.findall(r"(?<!\d)(\d{6})\s*曾以「", notes))
+    return sorted(months)
+
+
+def _piaojiao_streak(record: dict[str, Any]) -> int:
+    """票交所月榜连续在榜期数；旧的「连续在榜」备注没有月份时按两期。"""
+    months = _piaojiao_months(record)
+    if len(months) >= 2:
+        return len(months)
+    return 2 if "连续在榜" in follow(record) else 1
+
+
+def _month_label(ym: str) -> str:
+    return f"{ym[:4]} 年 {int(ym[4:])} 月"
+
+
+def _piaojiao_month_text(months: list[str]) -> str:
+    years = {m[:4] for m in months}
+    if len(years) == 1:
+        return f"{months[0][:4]} 年 " + "、".join(f"{int(m[4:])} 月" for m in months)
+    return "、".join(_month_label(m) for m in months)
+
+
+def _piaojiao_phrase(record: dict[str, Any], prefix: str = "票交所逾期") -> str:
+    streak = _piaojiao_streak(record)
+    if streak >= 2:
+        return f"{prefix}连续{_CN_NUM.get(streak, str(streak))}期在榜"
+    months = _piaojiao_months(record)
+    if months:
+        return f"{prefix}在榜（{_month_label(months[-1])}期）"
+    return f"{prefix}在榜"
+
+
 def short_signal_text(record: dict[str, Any]) -> str:
     source = text(record.get("信号源"))
-    notes = follow(record)
-    if "延迟披露" in source:
-        return "票交所延迟披露名单连续两期在榜" if "连续在榜" in notes else "票交所延迟披露名单在榜（9 月期）"
-    if "票交所" in source:
-        if "连续在榜" in notes:
-            return "票交所商票逾期名单连续两期在榜"
-        suffix = "（2026 年 10 月期）" if "票交所202610" in text(record.get("案号")) else ""
-        return "票交所商票逾期名单在榜" + suffix
+    if "票交所" in source or "延迟披露" in source:
+        return _piaojiao_phrase(record)
     return SRC_LABEL.get(source, source or "公开风险信号")
 
 
@@ -438,6 +829,43 @@ def tag_snapshot(record: dict[str, Any]) -> str:
     return f"被执行x{match.group(1)}·失信x{match.group(2)}" if match else "标签待复核"
 
 
+def judicial_debt_text(record: dict[str, Any]) -> str:
+    """负债列：这家企业现在背着什么执行案件。
+
+    以结构化「司法标签」（执x/终x/失x/限x）为准——它才是查核写回的原始字段；
+    只有该字段缺失时才回退到跟进记录散文里逐段找。
+
+    2026-12-07 用户提问「为什么待复核的都上榜了」的根因：旧实现只读**最后一段**
+    跟进记录、且只认「执29/终144」这种斜杠写法，于是
+      ① 写成「执x29；终x144」（带 x）的记录解析失败；
+      ② 最后一段只写了资产复核结论（如富力「预估值≥1000亿为免费口径」）的压根没有四标签；
+    两类都落到「标签待复核」，读者以为这家没查过数据。实际上它们的司法标签齐全
+    （华姿 执29/终144/失29/限218），分数也确实由真实数据支撑，只是这一列渲染错了。
+    """
+    if has_judicial_numbers(record):
+        counts = judicial_counts(record)
+        if not any(counts.values()):
+            return "现存无执行中案件"
+        return (
+            f"现存：被执行{counts['executed']}/终本{counts['finished']}"
+            f"/失信{counts['dishonest']}/限高{counts['limited']}"
+        )
+    for segment in reversed(re.split(r"[｜|]", text(record.get("跟进记录")))):
+        match = re.search(r"执(\d+)/终(\d+)/失(\d+)/限(\d+)", segment)
+        if match:
+            executed, finished, dishonest, limited = (int(x) for x in match.groups())
+            if not any((executed, finished, dishonest, limited)):
+                return "现存无执行中案件"
+            return (
+                f"现存：被执行{executed}/终本{finished}"
+                f"/失信{dishonest}/限高{limited}"
+            )
+        snapshot = tag_snapshot({"历史备注": "", "跟进记录": segment})
+        if snapshot.startswith("现存"):
+            return snapshot
+    return "标签待复核"
+
+
 def latest_review(record: dict[str, Any]) -> str | None:
     parts = re.findall(
         r"(?:0[1-9]|1[0-2])-[0-3]\d(?:复核|查核)(?:\([^)]*\))?[：:]\s*([^｜|]+)",
@@ -457,6 +885,177 @@ def has_asset(record: dict[str, Any]) -> bool:
         or estimate_for_sort(record) is not None
         or (isinstance(clues, (int, float)) and clues > 0)
     )
+
+
+# ─────────────────────── 变化检测（2026-12-03 新增） ───────────────────────
+
+
+def judicial_counts(record: dict[str, Any]) -> dict[str, int]:
+    """从「司法标签」解析 被执行/终本/失信/限高 计数；解析不到按 0。"""
+    raw = text(record.get("司法标签"))
+    counts: dict[str, int] = {}
+    for field_name, label in (
+        ("executed", "执"),
+        ("finished", "终"),
+        ("dishonest", "失"),
+        ("limited", "限"),
+    ):
+        match = re.search(rf"{label}{JUDICIAL_SEP}(\d+)", raw)
+        counts[field_name] = int(match.group(1)) if match else 0
+    return counts
+
+
+def has_judicial_signal(record: dict[str, Any]) -> bool:
+    return any(value > 0 for value in judicial_counts(record).values())
+
+
+# ─────────────────────── 破产申请（2026-12-09 用户定版「纳入」） ───────────────────────
+
+
+def bankruptcy_count(record: dict[str, Any]) -> int | None:
+    """查核写回的「破产申请 N 起」。
+
+    None＝这条记录压根没查过破产这一项（早期记录）；0＝查过、确实为零。两者不能混：
+    把「没查」当「为零」会让老记录白拿「无破产」的信任，把「为零」当「没查」又会天天重报。
+    """
+    match = BANKRUPTCY_RE.search(follow(record))
+    return int(match.group(1)) if match else None
+
+
+def bankruptcy_open(record: dict[str, Any]) -> bool:
+    """有破产申请记录（>0），足以推翻「可触达」这个前提。"""
+    count = bankruptcy_count(record)
+    return bool(count and count > 0)
+
+
+def bankruptcy_body(record: dict[str, Any]) -> str:
+    """观察行正文：给数字、给为什么不能直接谈、给下一步核什么。"""
+    count = bankruptcy_count(record) or 0
+    return (
+        f"破产申请 {count} 起（页面有这个字段，是否已裁定受理未核）。"
+        "破产一旦受理，谈的对手就变成管理人、处置节奏由法院和债权人会议决定，"
+        "不能按「可触达」直接上门谈——先查破产审查案号与受理裁定："
+        "已受理的转程序内跟踪（找管理人）；未受理或已撤回的，回到名单按普通债权谈。"
+        f"现状 {tag_snapshot(record)}，核实前不进名单"
+    )
+
+
+def record_digest(record: dict[str, Any], as_of: datetime) -> dict[str, Any]:
+    """期末快照摘要：只记会触发「有变化」的实质字段，不记会自然衰减的综合分。
+
+    综合分每周统一衰减 0.1，若把它算进变化判定，全库每周都会「变」。
+    """
+    counts = judicial_counts(record)
+    checked = parse_date_value(record.get("查核日期"), as_of)
+    clues = record.get("财产线索数")
+    return {
+        "tags": text(record.get("司法标签")),
+        "clues": int(clues) if isinstance(clues, (int, float)) else None,
+        "tier": tier(record),
+        "estimate": estimate_for_sort(record),
+        "check": checked.isoformat() if checked else "",
+        "signal": signal_date(record),
+        "window": text(record.get("窗口状态")),
+        **counts,
+    }
+
+
+def digest_map(records: Sequence[dict[str, Any]], as_of: datetime) -> dict[str, dict[str, Any]]:
+    return {rec_name(record): record_digest(record, as_of) for record in records}
+
+
+def _digest_signal(digest: dict[str, Any] | None) -> bool:
+    if not isinstance(digest, dict):
+        return False
+    return any(int(digest.get(key) or 0) > 0 for key in ("executed", "finished", "dishonest", "limited"))
+
+
+def _digest_facts(digest: dict[str, Any] | None) -> tuple[Any, ...]:
+    if not isinstance(digest, dict):
+        return ()
+    return (
+        digest.get("tags"),
+        digest.get("clues"),
+        digest.get("tier"),
+        digest.get("estimate"),
+        digest.get("window"),
+    )
+
+
+def build_change_model(
+    records: Sequence[dict[str, Any]],
+    as_of: datetime,
+    last_sent: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """本期到底发生了什么：新查核、新信号、事实变化。
+
+    只跟「上一次真正发出的稿」比；基线缺失时返回 baseline=False，正文降级为首次基线口径。
+    """
+    last_sent = last_sent or {}
+    previous = {
+        str(name): digest
+        for name, digest in (last_sent.get("digests") or {}).items()
+        if isinstance(digest, dict)
+    }
+    baseline = bool(previous or last_sent.get("list_keys"))
+    start = as_of.date() - timedelta(days=REVIEW_WINDOW_DAYS)
+    reviewed: list[dict[str, str]] = []
+    new_signals: list[dict[str, Any]] = []
+    changed: list[dict[str, Any]] = []
+    for record in records:
+        name = rec_name(record)
+        window = text(record.get("窗口状态"))
+        if "可触达" not in window:
+            continue
+        if is_flagged(record):
+            continue
+        current = record_digest(record, as_of)
+        prev = previous.get(name)
+        checked = parse_date_value(record.get("查核日期"), as_of)
+        in_window = bool(checked and start <= checked <= as_of.date())
+        if in_window:
+            counts = judicial_counts(record)
+            reviewed.append(
+                {
+                    "name": name,
+                    "date": checked.isoformat() if checked else "",
+                    "tags": text(record.get("司法标签")) or "待核",
+                    "asset": asset_text(record),
+                    "signal": "有信号" if any(counts.values()) else "无信号",
+                }
+            )
+        if not baseline:
+            continue
+        if _digest_signal(current) and not _digest_signal(prev):
+            new_signals.append(
+                {
+                    "name": name,
+                    "tags": text(record.get("司法标签")),
+                    "asset": short_asset_text(record),
+                    "date": checked.isoformat() if checked else "",
+                    "why": "首次出现司法信号" if isinstance(prev, dict) else "新入池且带司法信号",
+                }
+            )
+        elif isinstance(prev, dict) and _digest_facts(current) != _digest_facts(prev):
+            changed.append(
+                {
+                    "name": name,
+                    "before": text(prev.get("tags")) or "无标签",
+                    "after": text(current.get("tags")) or "无标签",
+                    "clues_before": prev.get("clues"),
+                    "clues_after": current.get("clues"),
+                    "kind": "tags" if prev.get("tags") != current.get("tags") else "facts",
+                }
+            )
+    return {
+        "baseline": baseline,
+        "reviewed": reviewed,
+        "new_signals": new_signals,
+        "changed": changed,
+        "fresh": {item["name"] for item in new_signals},
+        "changed_names": {item["name"] for item in changed},
+    }
+
 
 
 # ───────────────────────────── W 纯数据变换 ─────────────────────────────
@@ -494,39 +1093,11 @@ def _history_map(history: dict[Any, Any] | None, week: int) -> dict[str, Any]:
     return value if isinstance(value, dict) else {}
 
 
-def _compress_stale_rows(
-    candidates: Sequence[dict[str, Any]],
-    evidence_history: dict[Any, Any] | None,
-    week: int,
-) -> int:
-    """连续 ≥2 期在榜且证据未变的行：违约证据列压成短句，不整段复读上周原话。
-
-    是否“变”由 evidence_history 按行键记录的上期证据文本判定；
-    GROUP_OVERRIDES 人工稿同样适用。
-    """
-    previous = _history_map(evidence_history, week - 1)
-    if not previous:
-        return 0
-    compressed = 0
-    for candidate in candidates:
-        if int(candidate.get("streak") or 1) < 2:
-            continue
-        before = previous.get(candidate["key"])
-        current = str(candidate.get("evidence_short") or candidate.get("evidence") or "").strip()
-        if isinstance(before, str) and before.strip() and before.strip() == current:
-            candidate["evidence_short"] = STALE_EVIDENCE_NOTE
-            candidate["evidence_stale"] = True
-            compressed += 1
-    return compressed
-
-
 def _list_changes(
     list_keys: Sequence[str],
-    history: dict[Any, Any] | None,
-    week: int,
+    previous: set[str],
 ) -> dict[str, Any]:
-    """对比上期在榜行键，点名新进/移出；常驻行不点。"""
-    previous = _history_keys(history or {}, week - 1)
+    """对比上一份实际发出的稿的在榜行键，点名新进/移出；常驻行不点。"""
     current = {str(key) for key in list_keys}
     if not previous:
         return {"new": [], "dropped": [], "baseline": False}
@@ -538,43 +1109,109 @@ def _list_changes(
 
 
 def _news_items(report: "Report") -> dict[str, str]:
+    delta = report.delta or {}
     return {
         "review_scale": f"{len(report.recent_review_dates)}|{len(report.candidates)}",
         "exclusion": f"{len(report.flagged)}|{len(report.observations)}",
         "self_signal": "|".join(report.self_signal_names),
         "override": "|".join(report.override_groups),
+        "first_row": str((report.candidates[0]["key"] if report.candidates else "")),
+        "new_signal": "|".join(item["name"] for item in delta.get("new_signals") or []),
+        "reviewed": "|".join(item["name"] for item in delta.get("reviewed") or []),
+        "evidence_changed": "|".join(item["name"] for item in delta.get("changed") or []),
     }
 
 
-def _single_candidate(record: dict[str, Any], as_of: datetime, streak: int = 1) -> dict[str, Any]:
+def _row_bonus(
+    members: Sequence[dict[str, Any]],
+    streak: int,
+    evidence_unchanged: bool,
+    change: dict[str, Any],
+) -> float:
+    """排序第四轴：本周真有变化的行上前，长期无变化的常驻行下沉。"""
+    fresh = change.get("fresh") or set()
+    changed = change.get("changed_names") or set()
+    names = [rec_name(record) for record in members]
+    if any(name in fresh for name in names):
+        return FRESH_SIGNAL_BONUS
+    if any(name in changed for name in names):
+        return EVIDENCE_CHANGED_BONUS
+    if streak >= 3 and evidence_unchanged:
+        for threshold, penalty in STALE_PENALTIES:
+            if streak >= threshold:
+                return -penalty
+    return 0.0
+
+
+def window_delta(current: dict[str, int], previous: Any) -> dict[str, int]:
+    """四个窗口桶的周环比；上期口径缺失时返回空（不编造 0）。"""
+    if not isinstance(previous, dict) or not previous:
+        return {}
+    delta: dict[str, int] = {}
+    for key in ("可触达", "疑似关闭", "待核实", "已关闭"):
+        before = int(previous.get(key) or 0)
+        after = int(current.get(key) or 0)
+        if before != after:
+            delta[key] = after - before
+    return delta
+
+
+def _window_stats_xml(report: "Report") -> str:
+    """在库统计行：只显示非零窗口；与上期比有变化才标增减，没变化就明说一致。"""
+    windows = report.stats["win"]
+    delta = (report.delta or {}).get("window_delta") or {}
+    baseline = bool((report.delta or {}).get("window_baseline"))
+    total = int(report.stats["total"])
+    total_delta = (report.delta or {}).get("total_delta")
+    total_suffix = f"（{'+' if total_delta > 0 else '−'}{abs(total_delta)}）" if isinstance(total_delta, int) and total_delta else ""
+    pieces = []
+    for key in ("可触达", "疑似关闭", "待核实", "已关闭"):
+        count = int(windows.get(key, 0))
+        change = delta.get(key)
+        suffix = ""
+        if isinstance(change, int) and change:
+            suffix = f"（{'+' if change > 0 else '−'}{abs(change)}）"
+        pieces.append(f"{key} <b>{count}</b>{suffix}")
+    tail = ""
+    if baseline and not delta and not total_delta:
+        tail = "（与上期一致）"
+    stale = (report.delta or {}).get("pending_stale") or {}
+    if stale.get("days"):
+        tail += f"；待核实最近一次查核 {stale.get('since', '')}，已挂 {stale['days']} 天"
+    pending_close = (report.delta or {}).get("pending_close") or []
+    if pending_close:
+        tail += f"；另有 {len(pending_close)} 家查核已判定注销/吊销、窗口状态待回写（仍计入可触达，见附录G）"
+    return f"在库 <b>{total}</b> 条{total_suffix}：" + " ｜ ".join(pieces) + tail
+
+
+
+
+def _single_candidate(
+    record: dict[str, Any], as_of: datetime, streak: int = 1, new_face: bool = False
+) -> dict[str, Any]:
     source = text(record.get("信号源"))
     notes = follow(record)
-    if "延迟披露" in source:
-        evidence = "上海票据交易所 2026 年 9 月延迟披露名单在榜（连续 3 月以上未按期披露）"
-    elif "票交所" in source:
-        if "连续在榜" in notes:
-            evidence = "上海票据交易所商票逾期名单连续两期在榜（2026 年 9 月、10 月）"
+    if "票交所" in source or "延迟披露" in source:
+        monthly_streak = _piaojiao_streak(record)
+        months = _piaojiao_months(record)
+        if monthly_streak >= 2:
+            evidence = (
+                f"上海票据交易所逾期月榜连续{_CN_NUM.get(monthly_streak, str(monthly_streak))}期在榜"
+                f"（{_piaojiao_month_text(months)}）"
+            )
         else:
-            evidence = "上海票据交易所商票逾期名单在榜"
-            if "票交所202610" in text(record.get("案号")):
-                evidence += "（2026 年 10 月《信用信息未披露名单》）"
+            evidence = "上海票据交易所逾期月榜在榜"
+            if months:
+                evidence += f"（{_month_label(months[-1])}期）"
     else:
         evidence = SRC_LABEL.get(source, source or "公开风险信号")
     review = latest_review(record)
-    if review:
-        match = re.search(r"执(\d+)/终(\d+)/失(\d+)/限(\d+)", review)
-        if match:
-            executed, finished, dishonest, limited = (int(match.group(i)) for i in range(1, 5))
-            debt = f"现存：被执行{executed}/终本{finished}/失信{dishonest}/限高{limited}"
-        else:
-            debt = "现存无执行中案件" if any(x in review for x in ("清零", "现存0", "全0")) else "标签待复核"
-        if "已全部了结" in review:
-            evidence += "；历史执行记录已全部了结"
-    else:
-        snapshot = tag_snapshot(record)
-        evidence += f"；{snapshot}"
-        debt = snapshot if snapshot.startswith("现存") else "标签待复核"
-    name = rec_name(record) + _streak_suffix(streak)
+    if review and "已全部了结" in review:
+        evidence += "；历史执行记录已全部了结"
+    if not review:
+        evidence += f"；{tag_snapshot(record)}"
+    debt = judicial_debt_text(record)
+    name = rec_name(record) + (NEW_FACE_TAG if new_face else _streak_suffix(streak))
     return {
         "key": rec_name(record),
         "name": name,
@@ -609,16 +1246,136 @@ def _group_portrait(record: dict[str, Any]) -> str:
     return result.strip("、， ").rstrip("；。") or "待评"
 
 
-def _group_key(members: Sequence[dict[str, Any]], as_of: datetime) -> tuple[Any, ...]:
-    scores = max(decayed_score(r, as_of) for r in members)
-    with_tier = [r for r in members if tier(r)]
-    value = (
-        max((len(TIERS) - TIERS.index(tier(r)), estimate_for_sort(r) or 0) for r in with_tier)
-        if with_tier
-        else (-1, 0)
+def _group_key(members: Sequence[dict[str, Any]], as_of: datetime, bonus: float = 0.0) -> float:
+    """集团总分（单一浮点）+ 本期变化加成。
+
+    旧口径把 bonus 放在元组第三位，只有前两轴完全相同时才生效，
+    而前两轴又几乎处处相等，结果 bonus 形同虚设；现在它直接加减在连续分数上。
+    """
+    return group_total_score(members, as_of) + bonus
+
+
+def load_project_index(cfg: Config | None = None) -> dict[str, Any] | None:
+    """读项目资料索引缓存；没有或读不了就当没这功能（正文那节自动不出现）。"""
+    path = (cfg.state_dir if cfg is not None else STATE_DIR) / PROJECT_INDEX_FILE
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            index = json.load(handle)
+    except (OSError, ValueError):
+        return None
+    return index if isinstance(index, dict) and index.get("projects") is not None else None
+
+
+def attach_prior_projects(report: Report, project_index: dict[str, Any] | None) -> None:
+    """把名单每行对回台账旧项目与飞书文件夹，写进 report.prior_projects（正文「存量接洽主体再度出险」用）。
+
+    只做字符串比对：索引是离线快照，错了也不该阻断出稿。
+    """
+    if not project_index:
+        return
+    sys.path.insert(0, str(BASE_DIR))
+    try:
+        import prior_projects as prior  # 同目录模块
+    except Exception:  # pragma: no cover - 缺模块时静默降级
+        return
+    if not hasattr(prior, "match_rows"):
+        return
+
+    rows: list[tuple[str, str, list[str]]] = []
+    for candidate in report.candidates:
+        key = str(candidate.get("key") or "")
+        if not key:
+            continue
+        name = str(candidate.get("qcc_name") or "") or key
+        extras: list[str] = [key]
+        group = str(candidate.get("group_affiliation") or "").strip()
+        if group:
+            extras.append(group)
+        rows.append((key, name, extras))
+    if not rows:
+        return
+
+    try:
+        matches = prior.match_rows(rows, project_index)
+    except Exception:  # pragma: no cover - 匹配异常不该毁掉整期周报
+        return
+
+    entries: list[dict[str, Any]] = []
+    for matched in matches:
+        if matched.is_empty():
+            continue
+        folders = matched.folders()
+        entries.append(
+            {
+                "key": matched.key,
+                "name": str(matched.name or matched.key),
+                "score": int(matched.score),
+                # 2 字品牌头这类弱证据要如实标出来，宁可让读者自己确认，不能替他下结论
+                "weak": bool(matched.is_weak()) if hasattr(matched, "is_weak") else int(matched.score) < 62,
+                "project_count": int(matched.project_count()),
+                "folders": [
+                    {
+                        "label": str(node.get("label") or ""),
+                        "url": str(node.get("url") or ""),
+                        "projects": [str(item) for item in node.get("projects") or []],
+                    }
+                    for node in folders
+                    if node.get("url")
+                ],
+            }
+        )
+    report.prior_projects = entries
+
+
+def attach_realestate(report: Report, cfg: Config | None = None) -> None:
+    """把名单里查到的东西对到事实账（派系/实控股东/开发过的地块），写进 report.realestate。
+
+    只读本地快照，出报告时不联网；缺模块或缺事实账就静默降级，不阻断出稿。
+    """
+    sys.path.insert(0, str(BASE_DIR))
+    try:
+        import realestate as re_facts  # 同目录模块
+    except Exception:  # pragma: no cover - 缺模块时静默降级
+        return
+    state_dir = cfg.state_dir if cfg is not None else STATE_DIR
+    facts, aliases = re_facts.load_facts(state_dir)
+    if not facts:
+        return
+    try:
+        re_facts.attach(report, facts, aliases)
+    except Exception:  # pragma: no cover - 事实账格式异常不该毁掉整期周报
+        return
+
+
+def compose_report(cfg: Config, records: Sequence[dict[str, Any]], as_of: datetime) -> Report:
+    """把一批记录编成本期报告。只读历史、不落盘，暂停前预编一次是安全的。"""
+    return finalize_report(
+        build_report(
+            records,
+            as_of,
+            _read_only_history(cfg, LIST_HISTORY_FILE),
+            _read_only_history(cfg, EVIDENCE_HISTORY_FILE),
+            _read_only_history(cfg, NEWS_HISTORY_FILE),
+            _read_only_history(cfg, LAST_SENT_FILE),
+            load_project_index(cfg),
+        )
     )
-    latest = max(signal_date(r) for r in members)
-    return scores, value, latest
+
+
+def _realestate_roster(report: Report, cfg: Config | None = None) -> list[dict[str, Any]]:
+    """清单里还要用企查查复核的每一家；缺模块就返回空，不许挡住出稿。"""
+    sys.path.insert(0, str(BASE_DIR))
+    try:
+        import realestate as re_facts  # 同目录模块
+        import realestate_prefetch as re_prefetch
+    except Exception:  # pragma: no cover - 缺模块时静默降级
+        return []
+    state_dir = cfg.state_dir if cfg is not None else STATE_DIR
+    facts, aliases = re_facts.load_facts(state_dir)
+    try:
+        return re_prefetch.roster(report, facts, aliases)
+    except Exception:  # pragma: no cover - 事实账异常不该毁掉整期周报
+        return []
 
 
 def build_report(
@@ -627,16 +1384,45 @@ def build_report(
     history: dict[Any, Any] | None = None,
     evidence_history: dict[Any, Any] | None = None,
     news_history: dict[Any, Any] | None = None,
+    last_sent: dict[str, Any] | None = None,
+    project_index: dict[str, Any] | None = None,
 ) -> Report:
-    """纯函数：不读/写 list_history，不执行 lark，不提交任何状态。"""
+    """纯函数：不读/写历史文件，不执行 lark，不提交任何状态。
+
+    上期对比基线优先取 last_sent（上一次真正发给用户的稿）；
+    没有 last_sent 时回退到按周的历史文件，保证老数据仍可跑。
+    """
     history = history or {}
     week, issue, run_id = make_run_id(as_of)
+    last_sent = last_sent or {}
+    has_last_sent = bool(last_sent.get("list_keys") or last_sent.get("digests"))
+    if has_last_sent:
+        prior_list = {str(key) for key in last_sent.get("list_keys") or []}
+        prior_evidence = {
+            str(k): str(v) for k, v in (last_sent.get("evidence_map") or {}).items()
+        }
+        prior_news = {
+            str(k): str(v) for k, v in (last_sent.get("news_items") or {}).items()
+        }
+    else:
+        prior_list = _history_keys(history, week - 1)
+        prior_evidence = _history_map(evidence_history, week - 1)
+        prior_news = _history_map(news_history, week - 1)
+    if has_last_sent:
+        # 连续在榜期数也以「上一次发出的稿」为上期，避免历史文件滞后导致 streak 判断失真。
+        history = dict(history)
+        history[week - 1] = sorted(prior_list)
+    change = build_change_model(records, as_of, last_sent)
     stats_windows = Counter(text(r.get("窗口状态")) or "空" for r in records)
     stats = {"total": len(records), "win": dict(sorted(stats_windows.items()))}
     reviews = recent_review_dates(records, as_of)
     reach = [r for r in records if "可触达" in text(r.get("窗口状态"))]
     flagged_records = [r for r in reach if is_flagged(r)]
-    reach_ok = [r for r in reach if not is_flagged(r)]
+    # 主体资格已灭失（存续状态=注销/吊销）的不进推荐与观察，即使窗口状态还没回写。
+    closed_by_status = {
+        rec_name(r) for r in records if any(k in text(r.get("存续状态")) for k in ("注销", "吊销"))
+    }
+    reach_ok = [r for r in reach if not is_flagged(r) and rec_name(r) not in closed_by_status]
 
     groups: dict[str, list[dict[str, Any]]] = {}
     singles: list[dict[str, Any]] = []
@@ -654,7 +1440,7 @@ def build_report(
         r
         for r in singles
         if not (
-            text(r.get("案号")).startswith("票交所202610")
+            re.search(r"票交所\d{6}", text(r.get("案号")))
             and not (isinstance(r.get("财产线索数"), (int, float)) and r.get("财产线索数"))
         )
     ]
@@ -675,20 +1461,37 @@ def build_report(
         override = GROUP_OVERRIDES.get(group_name)
         note = GROUP_NOTE.get(group_name, "")
         display = f"{group_name}（成员{count}家）"
+        group_streak = _streak(group_name, week, history)
+        # 集团聚合只出一行，成员页不单列；组内若有成员带破产申请，必须挂在这一行上，
+        # 否则「一行代表 28 家」会把「这家已经进程序了」这类硬事实整个吞掉。
+        bank_members = [rec_name(r) for r in members if bankruptcy_open(r)]
+        bank_clause = (
+            f"；集团内 {'、'.join(bank_members)} 有破产申请，先核是否已受理（已受理转管理人）"
+            if bank_members
+            else ""
+        )
         if override:
             qcc_name = override.get("qcc_name") or rec_name(top)
+            override_short = override.get("evidence_short", override["why"])
+            bonus = _row_bonus(
+                members,
+                group_streak,
+                bool(prior_evidence)
+                and _evidence_fingerprint(prior_evidence.get(group_name)) == _evidence_fingerprint(override_short),
+                change,
+            )
             candidate = {
                 "key": group_name,
-                "name": display + _streak_suffix(_streak(group_name, week, history)),
+                "name": display + _streak_suffix(group_streak),
                 "kind": "group",
-                "streak": _streak(group_name, week, history),
+                "streak": group_streak,
                 "evidence": override["why"],
-                "evidence_short": override.get("evidence_short", override["why"]),
+                "evidence_short": override_short,
                 "asset": override["asset"],
                 "asset_short": override.get("asset_short", override["asset"]),
                 "debt": override["debt"],
                 "window": "可触达",
-                "action": override["action"] + "（触达前必核程序现状）",
+                "action": override["action"] + bank_clause + "（触达前必核程序现状）",
                 "signal_date": max(signal_date(r) for r in members),
                 "qcc_name": qcc_name,
                 "qcc_label": override.get("qcc_label") or short_label(qcc_name),
@@ -696,8 +1499,10 @@ def build_report(
                 "group_affiliation": group_name,
                 "note": note,
                 "manual_snapshot": True,
+                "_judicial": sum(judicial_points(r) for r in members),
+                "_judicial_known": all(has_judicial_numbers(r) for r in members),
             }
-            candidates.append((_group_key(members, as_of), candidate))
+            candidates.append((_group_key(members, as_of, bonus), candidate))
             override_groups.append(group_name)
             continue
 
@@ -706,7 +1511,7 @@ def build_report(
         with_asset = [r for r in members if has_asset(r)]
         if group_strong:
             evidence = (
-                f"同一集团 {len(heavy)} 家成员集中出现风险记录"
+                f"同一集团 {len(heavy)} 家成员已有风险记录（集团共 {count} 家）"
                 f"（信号日期 {signal_date(heavy[0])}），代表：{rec_name(top)}"
             )
         else:
@@ -716,7 +1521,7 @@ def build_report(
             else:
                 evidence = f"同一集团 {count} 家成员反查入库，暂无重大司法风险记录"
         evidence_short = (
-            f"{len(heavy)} 家成员集中出现风险记录；代表：{rec_name(top)}"
+            f"{len(heavy)} 家成员已有风险记录（集团共 {count} 家）；代表：{rec_name(top)}"
             if group_strong
             else evidence
         )
@@ -735,18 +1540,26 @@ def build_report(
             asset_short = "集团资产线索待查"
             debt = "待评"
         if group_strong:
+            bonus = _row_bonus(
+                members,
+                group_streak,
+                bool(prior_evidence)
+                and _evidence_fingerprint(prior_evidence.get(group_name)) == _evidence_fingerprint(evidence_short),
+                change,
+            )
             candidate = {
                 "key": group_name,
-                "name": display + _streak_suffix(_streak(group_name, week, history)),
+                "name": display + _streak_suffix(group_streak),
                 "kind": "group",
-                "streak": _streak(group_name, week, history),
+                "streak": group_streak,
                 "evidence": evidence,
                 "evidence_short": evidence_short,
                 "asset": asset,
                 "asset_short": asset_short,
                 "debt": debt,
                 "window": "可触达",
-                "action": "优先触达：谈集团层面预重整合作；成员逐户排产明细见 Base（触达前必核程序现状）",
+                "action": "优先触达：谈集团层面预重整合作；成员逐户排产明细见 Base（触达前必核程序现状）"
+                + bank_clause,
                 "signal_date": max(signal_date(r) for r in members),
                 "qcc_name": rec_name(asset_record or top),
                 "qcc_label": short_label(rec_name(asset_record or top)),
@@ -754,8 +1567,10 @@ def build_report(
                 "group_affiliation": group_name,
                 "note": note,
                 "manual_snapshot": False,
+                "_judicial": sum(judicial_points(r) for r in members),
+                "_judicial_known": all(has_judicial_numbers(r) for r in members),
             }
-            candidates.append((_group_key(members, as_of), candidate))
+            candidates.append((_group_key(members, as_of, bonus), candidate))
             continue
 
         best = max(with_asset, key=lambda r: estimate_for_sort(r) or 0) if with_asset else None
@@ -788,25 +1603,188 @@ def build_report(
         )
 
     candidates.sort(key=lambda pair: pair[0], reverse=True)
+
+    # 零司法信号门槛（2026-12-07 用户定版）：执/终/失/限 四项全 0 的候选不进名单，
+    # 转「名单外重点观察」。集团行按全组成员司法点数之和判，单条行按自身判。
+    zero_judicial_obs: list[dict[str, str]] = []
+    bankruptcy_obs: list[dict[str, str]] = []
+
+    def _gate_zero_judicial(label: str, reason_source: str) -> dict[str, str]:
+        body = (
+            f"{reason_source}，被执行/终本/失信/限高四项全 0——尚无司法程序可对接，"
+            "本期只做名单外重点观察；一旦出现任一司法信号自动回到名单"
+        )
+        return {"kind": "zero_judicial", "name": label, "label": label, "body": body, "text": f"{label}：{body}"}
+
+    kept_candidates = []
+    for score, candidate in candidates:
+        points = float(candidate.pop("_judicial", 0.0))
+        known = bool(candidate.pop("_judicial_known", False))
+        if known and points <= JUDICIAL_GATE:
+            src = "票交所在榜（商票逾期）" if "票交所" in text(candidate.get("evidence")) else "仅资产/规模信号"
+            zero_judicial_obs.append(_gate_zero_judicial(candidate["key"], src))
+            continue
+        kept_candidates.append((score, candidate))
+    candidates = kept_candidates
     group_candidates = [candidate for _, candidate in candidates]
 
     # 无线索单条不占推荐行；自身有信号且已查有资产的集团成员回到同一三轴队列。
     single_pool = [r for r in singles if has_asset(r)] + self_signals
     single_pool = sorted(single_pool, key=lambda r: rank_record(r, as_of), reverse=True)
-    slots = max(MAX_ROWS - len(group_candidates), 0)
-    single_candidates = []
-    for record in single_pool[:slots]:
+    gated_singles = []
+    for record in single_pool:
+        if is_known_zero_judicial(record):
+            src = "票交所在榜（商票逾期）" if "票交所" in text(record.get("信号源")) else "仅资产/规模信号"
+            zero_judicial_obs.append(_gate_zero_judicial(rec_name(record), src))
+            continue
+        if bankruptcy_open(record):
+            name = rec_name(record)
+            body = bankruptcy_body(record)
+            bankruptcy_obs.append(
+                {"kind": "bankruptcy", "name": name, "label": name, "body": body, "text": f"{name}：{body}"}
+            )
+            continue
+        gated_singles.append(record)
+    single_pool = gated_singles
+
+    def single_order(record: dict[str, Any]) -> float:
+        """单一浮点总分 + 新鲜度加成；加分直接作用于连续分数，不再当同分兜底。"""
         streak = _streak(rec_name(record), week, history)
-        single_candidates.append(_single_candidate(record, as_of, streak))
-    all_candidates = group_candidates + single_candidates
+        evidence_short = short_signal_text(record)
+        bonus = _row_bonus(
+            [record],
+            streak,
+            bool(prior_evidence)
+            and _evidence_fingerprint(prior_evidence.get(rec_name(record)))
+            == _evidence_fingerprint(evidence_short),
+            change,
+        )
+        return total_score(record, as_of) + bonus
+
+    single_pool = sorted(single_pool, key=single_order, reverse=True)
+
+    # 名单 = 至多 (MAX_ROWS − NEW_FACE_SLOTS) 行在跟 + 至少 NEW_FACE_SLOTS 行本期新面孔。
+    # 新面孔＝近 NEW_FACE_COOLDOWN 期没上过榜；不够就由排序靠前的合格候补顶掉队尾的在跟行，
+    # 被顶掉的行会照常在「名单变动」里报移出——这正是用户要的「每期看得出换了人」。
+    # 两个集合管两件事，不要混用：
+    #   `on_last_list` 决定「谁算在跟行」——只有上一期在榜的才算，其余都进新面孔队列排队。
+    #   `recent`       决定「谁配挂『本期新面孔』标签」——冷却期内上过榜的不算新面孔，
+    #                  否则读者会看到「本期新面孔」其实是两周前刚下榜的老朋友。
+    # 早先这两个判断共用一个集合，结果冷却期把新面孔队列也一起掐空了：
+    # 池子小的时候连续几期一个新面孔都挑不出来，名单直接冻住。
+    on_last_list: set[str] = {str(k) for k in (prior_list or [])}
+    recent: set[str] = set(on_last_list)
+    for back in range(1, NEW_FACE_COOLDOWN + 1):
+        recent |= _history_keys(history, week - back)
+
+    def _is_new_face(key: str) -> bool:
+        return key not in recent
+
+    def _followed(key: str) -> bool:
+        return key in on_last_list
+
+    # 榜单必须让集团行与单条行按同一个总分混排。旧写法是「先排好集团、再接上单条」，
+    # 于是只要集团数不足 10，所有集团行就会无条件霸占前排，全局排序根本没生效。
+    pool: list[tuple[float, str, str, Any]] = [
+        (score, candidate["key"], "group", candidate) for score, candidate in candidates
+    ]
+    pool += [(single_order(r), rec_name(r), "single", r) for r in single_pool]
+    pool.sort(key=lambda item: item[0], reverse=True)
+
+    order = list(range(len(pool)))
+    incumbents = [i for i in order if _followed(pool[i][1])]
+    newcomers = [i for i in order if not _followed(pool[i][1])]
+
+    # 新面孔的挑选顺序：没上过榜的优先 → 隔得越久越优先 → 同档按当期总分。
+    # 不做硬性冷却排除：池子小的时候（比如只有 380 条、还被零司法门槛滤掉一批），
+    # 硬冷却会让「可当新面孔的人」提前耗尽，之后若干期一个人都换不出来，名单冻住。
+    # 软排序在池子够大时效果和硬冷却一样（永远优先挑从没露过面的），池子小的时候
+    # 退化成「挑隔得最久的」，最差也就是把两周前下榜的企业请回来，而不是原地不动。
+    last_listed: dict[str, int] = {}
+    for week_key, listed in history.items():
+        try:
+            listed_week = int(week_key)
+        except (TypeError, ValueError):
+            continue
+        if listed_week >= week:
+            continue
+        for name in listed:
+            if last_listed.get(name) is None or last_listed[name] < listed_week:
+                last_listed[name] = listed_week
+
+    def _newcomer_rank(index: int) -> tuple[int, int, float]:
+        name = pool[index][1]
+        gap = last_listed.get(name)
+        if gap is None:
+            return (0, -1, -pool[index][0])
+        # 冷却期内的排在最后，但仍可用——宁可请回两周前下榜的，也不让名单冻住。
+        tier = 2 if week - gap <= NEW_FACE_COOLDOWN else 1
+        return (tier, gap, -pool[index][0])
+
+    newcomers.sort(key=_newcomer_rank)
+
+    keep_slots = MAX_ROWS - NEW_FACE_SLOTS
+    # 「在跟」与「新面孔」各自掐各自的队头，不混排：在跟行之间按当期总分重排，
+    # 但不让新面孔把它们整批挤出去。混排过一次，7 行在跟直接变成 0 行——
+    # 那不是「换尾巴」，是把名单推倒重来，用户跟了几期的线索就全断了。
+    picked = incumbents[:keep_slots] + newcomers[:NEW_FACE_SLOTS]
+    # 2026-12-09 余总补充：3 家新企业是下限，另外还有一个「分高的位」——排在后面但分更高的
+    # 新面孔可以直接顶掉本期分数最低的那一行在跟。原话是「他有一个是他本来就是分高的加上来的
+    # ……这期应该是 4 个」，即名单可能变成「6 行在跟 ＋ 4 行新面孔」。
+    # 只顶一行、且必须严格高于被顶行；在跟行本来就凑不满 keep_slots 时不动手
+    # （那种情况下面的补位逻辑本来就会用新面孔填满，再顶一次会把在跟行顶到 5 行以下）。
+    if len(incumbents) >= keep_slots and len(newcomers) > NEW_FACE_SLOTS:
+        floor = min(incumbents[:keep_slots], key=lambda i: pool[i][0])
+        challenger = newcomers[NEW_FACE_SLOTS]
+        if pool[challenger][0] > pool[floor][0]:
+            picked = [i for i in picked if i != floor] + [challenger]
+    if len(picked) < MAX_ROWS:
+        taken = set(picked)
+        rest = [i for i in order if i not in taken]
+        picked = picked + rest[: MAX_ROWS - len(picked)]
+    picked = sorted(picked)
+
+    # 集团行上限（2026-12-07 用户定版「3 集团 + 7 公司」）：集团行是聚合信号，一行代表
+    # 20–30 家成员，占满名单会让读者通篇看到「某某系」却拿不到可联系的具体主体。
+    # 注意是**上限不是下限**：全库有信号的集团今天只有 3 个，集团不足 3 个时由公司行补满，
+    # 绝不为了凑数把「无新信号」的集团行拉进来（空港系、正成系本季就在观察区）。
+    group_picked = [i for i in picked if pool[i][2] == "group"]
+    if len(group_picked) > GROUP_ROW_CAP:
+        keep = set(sorted(group_picked, key=lambda i: pool[i][0], reverse=True)[:GROUP_ROW_CAP])
+        dropped = {i for i in group_picked if i not in keep}
+        picked = [i for i in picked if i not in dropped]
+        taken = set(picked)
+        for i in order:
+            if len(picked) >= MAX_ROWS:
+                break
+            if i in taken or pool[i][2] == "group":
+                continue
+            picked.append(i)
+            taken.add(i)
+        picked = sorted(picked)
+
+    all_candidates = []
+    for index in picked:
+        _, key, kind, item = pool[index]
+        new_face = _is_new_face(key)
+        if kind == "group":
+            candidate = dict(item)
+            if new_face and int(candidate.get("streak") or 1) < 2:
+                candidate["name"] = str(candidate["name"]) + NEW_FACE_TAG
+        else:
+            streak = _streak(rec_name(item), week, history)
+            candidate = _single_candidate(item, as_of, streak, new_face)
+        candidate["new_face"] = new_face
+        all_candidates.append(candidate)
+    new_face_keys = [c["key"] for c in all_candidates if c.get("new_face")]
 
     flagged_obs = [
         {
             "kind": "flagged",
             "name": rec_name(r),
             "label": rec_name(r),
-            "body": f"{flag_reasons(r)}，核实前视同待评、暂不进名单（见附录F数据口径说明）",
-            "text": f"{rec_name(r)}：{flag_reasons(r)}，核实前视同待评、暂不进名单（见附录F数据口径说明）",
+            "body": f"{flag_reasons(r)}；权属核清前视同待评、暂不进名单（判读方法见附录F）",
+            "text": f"{rec_name(r)}：{flag_reasons(r)}；权属核清前视同待评、暂不进名单（判读方法见附录F）",
         }
         for r in flagged_records
     ]
@@ -834,7 +1812,9 @@ def build_report(
                 ),
             }
         )
-    observations = (flagged_obs[:3] + group_watch + flagged_obs[3:] + no_clue_obs)[:7]
+    observations = (
+        bankruptcy_obs + flagged_obs[:3] + zero_judicial_obs + group_watch + flagged_obs[3:] + no_clue_obs
+    )[:MAX_OBSERVATIONS]
     reviewed_count = sum(1 for r in records if "复核" in follow(r))
     closed_recent = []
     for record in records:
@@ -849,8 +1829,66 @@ def build_report(
                 {"name": rec_name(record), "date": checked.isoformat(), "note": note[:240]}
             )
     list_keys = [c["key"] for c in all_candidates]
-    stale_rows = _compress_stale_rows(all_candidates, evidence_history, week)
-    changes = _list_changes(list_keys, history, week)
+    # 2026-12-09 用户定版：违约证据列每期都写全，不再有「同上期」占位。
+    rendered_evidence = {
+        c["key"]: str(c.get("evidence_short") or c.get("evidence") or "") for c in all_candidates
+    }
+    stale_rows = 0  # 保留字段供 ledger 兼容；压缩口径已废止。
+    changes = _list_changes(list_keys, prior_list)
+    previous_windows = (last_sent.get("window_stats") or {}).get("win")
+    previous_total = (last_sent.get("window_stats") or {}).get("total")
+    pending = [r for r in records if "待核实" in text(r.get("窗口状态"))]
+    pending_dates = [
+        d for d in (parse_date_value(r.get("查核日期"), as_of) for r in pending) if d is not None
+    ]
+    pending_stale: dict[str, Any] = {}
+    if pending_dates:
+        oldest = min(pending_dates)
+        days = (as_of.date() - oldest).days
+        if days >= 14:
+            pending_stale = {"count": len(pending), "since": oldest.isoformat(), "days": days}
+    delta = dict(change)
+    delta.update(
+        {
+            "entered": [str(k) for k in changes.get("new") or []],
+            "new_faces": new_face_keys,
+            # 只算「在跟行」的进出：轮换进来的新面孔是机制，不该把空转周伪装成有变化。
+            "entered_incumbent": [str(k) for k in changes.get("new") or [] if str(k) not in new_face_keys],
+            "left": [str(k) for k in changes.get("dropped") or []],
+            "closed": [item["name"] for item in closed_recent],
+            "prior_first_row": str((last_sent.get("list_keys") or [""])[0]) if last_sent.get("list_keys") else "",
+            "window_baseline": bool(previous_windows),
+            "window_delta": window_delta(stats["win"], previous_windows),
+            "total_delta": (
+                int(stats["total"]) - int(previous_total)
+                if isinstance(previous_total, int) and previous_total
+                else None
+            ),
+            "pending_stale": pending_stale,
+            # 查核已判定注销/吊销、但窗口状态还没回写成「已关闭」：仍挂在可触达计数里。
+            "pending_close": [
+                rec_name(r)
+                for r in records
+                if any(k in text(r.get("存续状态")) for k in ("注销", "吊销"))
+                and "已关闭" not in text(r.get("窗口状态"))
+            ],
+            "evidence_changed": [
+                {"key": key, "before": str(prior_evidence.get(key)), "after": after}
+                for key, after in rendered_evidence.items()
+                if prior_evidence.get(key)
+                and _evidence_fingerprint(prior_evidence.get(key)) != _evidence_fingerprint(after)
+            ],
+        }
+    )
+    # 短稿判定只看「实打实的新事」：新信号／在做跟的行换人／证据变化／新增关闭。
+    # 轮换进来的新面孔和它们顶掉的队尾行属于机制，不算新事——否则短稿再也不会出现。
+    short_mode = bool(
+        delta.get("baseline")
+        and not delta.get("new_signals")
+        and not delta.get("entered_incumbent")
+        and not delta.get("evidence_changed")
+        and not delta.get("closed")
+    )
     report = Report(
         week=week,
         issue_date=issue,
@@ -860,20 +1898,56 @@ def build_report(
         recent_review_dates=reviews,
         candidates=all_candidates,
         observations=observations,
-        flagged=[{"name": rec_name(r), "reason": flag_reasons(r)} for r in flagged_records],
+        flagged=[
+            {"name": rec_name(r), "reason": flag_reasons(r), "detail": ownership_detail(r)}
+            for r in flagged_records
+        ],
         self_signal_names=self_signal_names,
         override_groups=override_groups,
         reviewed_count=reviewed_count,
         list_keys=list_keys,
+        unparsed_judicial=unparsed_judicial_records(reach),
         closed_recent=closed_recent,
         list_changes=changes,
         stale_rows=stale_rows,
+        delta=delta,
+        short_mode=short_mode,
+        reviewed_this_week=delta.get("reviewed") or [],
+        prior_document_url=str(last_sent.get("document_url") or ""),
+        digests=digest_map(records, as_of),
+        # 基线存的就是本期实际渲染的证据文本（取压缩前原文，无占位符）。
+        evidence_map=dict(rendered_evidence),
     )
     report.news_items = _news_items(report)
-    previous_news = _history_map(news_history, week - 1)
+    attach_prior_projects(report, project_index)
+    attach_realestate(report)
     report.suppressed_news = {
-        key for key, value in report.news_items.items() if previous_news.get(key) == value
+        key for key, value in report.news_items.items() if prior_news.get(key) == value
     }
+    # 2026-12-03 用户定版：新信号不挤名单（名单按三轴稳定排序），一律进附录单列。
+    record_by_name = {rec_name(r): r for r in records}
+    listed = set(list_keys)
+    rows = []
+    for item in delta.get("new_signals") or []:
+        record = record_by_name.get(item["name"])
+        if record is None:
+            continue
+        bundle = _single_candidate(record, as_of, 1)
+        rows.append(
+            {
+                "name": bundle["key"],
+                "on_list": bundle["key"] in listed,
+                "evidence": bundle["evidence"],
+                "debt": bundle["debt"],
+                "asset": bundle["asset"],
+                "signal_date": bundle["signal_date"],
+                "action": "先核财产线索权属与执行案件现状，再决定是否跟进（触达前必核程序现状）",
+                "qcc_url": bundle["qcc_url"],
+                "qcc_label": bundle["qcc_label"],
+                "why": item.get("why") or "",
+            }
+        )
+    report.new_signal_rows = rows
     return report
 
 
@@ -884,21 +1958,89 @@ def x(value: Any) -> str:
     return escape(str(value), {"\r": "", "\n": "<br/>"})
 
 
+def _brief_evidence(value: Any, limit: int = 34) -> str:
+    """结论段里的证据对比只留主干，避免整段上周原话塞进一条 li。"""
+    raw = str(value or "").split("；")[0].strip()
+    return raw[:limit] + ("…" if len(raw) > limit else "")
+
+
+def _evidence_fingerprint(value: Any) -> str:
+    """判断「证据是否变化」时忽略措辞调整，只比事实。
+
+    行文从「22 家成员集中出现风险记录」改为「21 家成员已有风险记录（集团共 22 家）」
+    属表述统一，不算本期新变化；成员数从 22 变 21 才算。
+    """
+    raw = str(value or "")
+    raw = re.sub(r"（集团共\s*\d+\s*家）", "", raw)
+    raw = raw.replace("集中出现风险记录", "出现风险记录").replace("已有风险记录", "出现风险记录")
+    return raw.strip()
+
+
+def _head_names(names: list[str], limit: int = 3) -> str:
+    """摘要里点名前几个，超出要报真实总数。
+
+    2026-12-10 定版：这期名单 6 在跟＋4 新面孔（高分补位顶掉一行），旧写法
+    `entered[:3]` 只列 3 家、又不说第 4 家，读起来像只有 3 家新进——
+    与留档的 4 家对不上，属于少报。
+    """
+    head = "、".join(str(n) for n in names[:limit])
+    if len(names) > limit:
+        return f"{head} 等 {len(names)} 家"
+    return head
+
+
 def render_summary(report: Report) -> str:
     """单行摘要：lark-cli 的 --text 含换行会切到 user 身份并要求
     im:message.send_as_user，单行才能稳定走 bot 私聊。"""
     windows = report.stats["win"]
-    top_names = "、".join(c["name"].split("（连续第")[0] for c in report.candidates[:3]) or "本期无推荐行"
+    shown = [
+        f"{key} {windows.get(key, 0)}"
+        for key in ("可触达", "疑似关闭", "待核实", "已关闭")
+    ]
+    window_line = f"在库 {report.stats['total']} 条：" + "｜".join(shown)
+    if (report.delta or {}).get("window_baseline") and not (report.delta or {}).get("window_delta"):
+        window_line += "（与上期一致）"
+    top_names = (
+        "、".join(
+            c["name"].split("（连续第")[0].split(NEW_FACE_TAG)[0] for c in report.candidates[:3]
+        )
+        or "本期无推荐行"
+    )
+    delta = report.delta or {}
+    if not delta.get("baseline"):
+        change_line = "本期建立对比基线，下周起只报变化。"
+    elif report.short_mode:
+        fresh_names = [str(k) for k in delta.get("new_faces") or []]
+        change_line = (
+            f"本期无新信号（复核 {len(report.reviewed_this_week)} 家），"
+            + (
+                f"名单换进 {len(fresh_names)} 行新面孔：{_head_names(fresh_names)}。"
+                if fresh_names
+                else "名单与上期一致。"
+            )
+        )
+    else:
+        bits = []
+        new_signals = delta.get("new_signals") or []
+        if new_signals:
+            bits.append("新信号：" + _head_names([item["name"] for item in new_signals]))
+        if delta.get("entered"):
+            bits.append("新进：" + _head_names(list(delta["entered"])))
+        if delta.get("left"):
+            bits.append("移出：" + _head_names(list(delta["left"])))
+        change_line = ("本期变化：" + "；".join(bits) + "。") if bits else "本期无名单变动。"
     parts = [
         f"【濒危企业信号周报 W{report.week}】",
         f"期号日期：{report.issue_date}；数据截至：{report.data_date}。",
-        f"在库 {report.stats['total']} 条：可触达 {windows.get('可触达', 0)}｜"
-        f"疑似关闭 {windows.get('疑似关闭', 0)}｜待核实 {windows.get('待核实', 0)}｜"
-        f"已关闭 {windows.get('已关闭', 0)}。",
+        window_line + "。",
+        change_line,
         f"本期推荐 {len(report.candidates)} 行，前三：{top_names}。",
     ]
     if report.override_groups:
-        parts.append("口径提醒：本期引用 2026-11-18 集团人工快照，非实时事实，须复核。")
+        parts.append(
+            f"口径提醒：{'、'.join(report.override_groups)} 那行的数字是 2026-11-18 照企查查页面手工抄的，"
+            "不是系统现查，谈之前请核对。"
+        )
     parts.append("周报文档：{document_url}")
     parts.append(f"信号池 Base：{BASE_URL}")
     return " ".join(parts)
@@ -930,17 +2072,117 @@ def _table_name_xml(candidate: dict[str, Any]) -> str:
     return x(candidate["name"])
 
 
+def _prior_xml(report: Report) -> list[str]:
+    """存量接洽主体再度出险——放在正文最前面（余总 2026-12-09 要求）。
+
+    原话：「曾经我谈过的某一个项目，它有可能要破产了……意味着我们有机会去介入了，
+    就重新把这个事情又捡起来了」「不要列在附录里边，要放在这里面，把它提到前面去」。
+    所以这一段排在「本周结论」之前。这是旧卷信息唯一的呈现处——2026-12-10 用户说
+    「附录J可以去掉了」，原来挂在附录里的那张全量旧卷索引已整节删除，别再加回来。
+
+    2026-12-10 用户定版：只留一个书面标题＋逐家条目，原来那段橙色说明框（为什么排最前、
+    生气曲线、旧卷需重核）整块删掉——道理读者已经知道，文档里不重复讲。
+    """
+    if not report.prior_projects:
+        return []
+    by_name = {str(c.get("qcc_name") or c["key"]): c for c in report.candidates}
+    rows = []
+    for item in report.prior_projects:
+        candidate = by_name.get(str(item.get("name") or "")) or by_name.get(str(item.get("key") or ""))
+        folders = item.get("folders") or []
+        links = "；".join(
+            f'<a href={quoteattr(folder["url"])}>{x(folder["label"] or "旧卷")}</a>' for folder in folders[:2]
+        )
+        samples = [name for folder in folders[:1] for name in (folder.get("projects") or [])[:2] if name]
+        bits = [f"台账登记 {int(item.get('project_count') or 0)} 个项目"]
+        if samples:
+            bits.append(f"旧项目 {'、'.join(samples)}")
+        if links:
+            bits.append(f"旧卷 {links}")
+        if candidate is not None:
+            bits.append(f"现在 {candidate.get('debt') or ''}")
+            window = str(candidate.get("window") or "")
+            if window:
+                bits.append(window)
+        rows.append(f"<li><b>{x(item['name'])}</b>：" + "；".join(b for b in bits if b) + "</li>")
+    if not rows:
+        return []
+    parts = [
+        "<h2>🔁 存量接洽主体再度出险（优先复盘）</h2>",
+        "<ul>",
+        *rows[:10],
+        "</ul>",
+    ]
+    if len(rows) > 10:
+        parts.append(f"<p>另有 {len(rows) - 10} 家同样有旧卷，需要时按项目名在【1、项目信息】台账里翻。</p>")
+    return parts
+
+
+def _equity_lines(report: Report, candidate: dict[str, Any]) -> list[str]:
+    """名单详情里的一到两条：这家归谁、做过哪些项目。
+
+    数据来自企查查实控人/股东/国有土地受让，核对后存在 state/realestate_facts.json。
+
+    2026-12-10 用户定版：不再单列一节、也不用余总的口语标题，直接并进每家的详情里。
+    2026-12-14 用户定版：查到什么写什么——系属那部分没有就不出「股权」行，
+    项目那部分没有就不出「开发项目」行，两样都没有这条详情干脆不出现。
+    """
+    entries = [item for item in (getattr(report, "realestate", None) or []) if item]
+    if not entries:
+        return []
+    want = {
+        str(candidate.get("key") or ""),
+        str(candidate.get("name") or ""),
+        str(candidate.get("qcc_name") or ""),
+    }
+    want.discard("")
+    hit = None
+    for item in entries:
+        have = {
+            str(item.get("key") or ""),
+            str(item.get("name") or ""),
+            str(item.get("qcc_name") or ""),
+        }
+        have.discard("")
+        if want & have:
+            hit = item
+            break
+    if hit is None:
+        return []
+    lines: list[str] = []
+    bits = []
+    if hit.get("faction"):
+        bits.append(f"集团归属 {x(hit['faction'])}")
+    if hit.get("holder"):
+        bits.append(f"直接股东 {x(hit['holder'])}")
+    if hit.get("controller"):
+        bits.append(f"实际控制人 {x(hit['controller'])}")
+    if bits:
+        lines.append(f"<li><b>股权</b>：{'；'.join(bits)}</li>")
+    projects = hit.get("projects") or []
+    if projects:
+        detail = "；".join(x(project) for project in projects)
+    elif hit.get("project_note"):
+        detail = x(hit["project_note"])
+    else:
+        detail = ""
+    if detail:
+        # 括号紧接在正文后面，先剥掉正文与括号内容各自尾部的句号，避免「核查。（…为准。）」这种叠标点。
+        if hit.get("caution"):
+            detail = detail.rstrip("。") + f"（{x(hit['caution']).rstrip('。')}）"
+        if hit.get("as_of"):
+            detail += f"；核对于 {x(hit['as_of'])}，来源 企查查"
+        lines.append(f"<li><b>开发项目</b>：{detail}</li>")
+    return lines
+
+
 def render_xml(report: Report) -> str:
     """按已核验样板 ZG7fdUyoEow2OwxbTkWciWChnJu revision 37 渲染。"""
     windows = report.stats["win"]
     latest_check = report.recent_review_dates[-1][5:] if report.recent_review_dates else ""
     check_note = f"（{latest_check} 企查查复核确认现存状态）" if latest_check else ""
     closed_note = f"（本周新增关闭 {len(report.closed_recent)} 家，见附录G）" if report.closed_recent else ""
-    stats_xml = (
-        f"在库 <b>{report.stats['total']}</b> 条：可触达 <b>{windows.get('可触达', 0)}</b> ｜ "
-        f"疑似关闭 <b>{windows.get('疑似关闭', 0)}</b> ｜ 待核实 <b>{windows.get('待核实', 0)}</b> ｜ "
-        f"已关闭 <b>{windows.get('已关闭', 0)}</b>{closed_note}"
-    )
+    stats_xml = _window_stats_xml(report) + closed_note
     parts: list[str] = [
         f"<title>濒危企业信号周报 W{report.week}（{report.issue_date}）</title>",
         (
@@ -957,21 +2199,141 @@ def render_xml(report: Report) -> str:
         ),
         f'<callout background-color="rgb(240,251,239)" border-color="rgb(142,224,133)" emoji="📊"><p>{stats_xml}</p></callout>',
     ]
+    delta = report.delta or {}
+    baseline = bool(delta.get("baseline"))
+    reviewed = report.reviewed_this_week
+    new_signals = delta.get("new_signals") or []
+    entered = [str(k) for k in delta.get("entered") or []]
+    left = [str(k) for k in delta.get("left") or []]
+    evidence_changed = delta.get("evidence_changed") or []
+    closed_now = delta.get("closed") or []
+    review_days = len(report.recent_review_dates)
     conclusions: list[tuple[str, str]] = []
-    conclusions.append(
-        (
-            "review_scale",
-            f"<li seq=\"auto\">近7天查核日期 {len(report.recent_review_dates)} 天（{x('、'.join(d[5:] for d in report.recent_review_dates))}）；"
-            f"本期形成 {len(report.candidates)} 行推荐，首行即本期优先关注对象。</li>",
+
+    # 1. 本期发生了什么（变化优先）：这一条不一定出现，但出现就说人话。
+    if not baseline:
+        opening = (
+            f"<li seq=\"auto\">本期建立对比基线：近7天查核 {review_days} 天、复核 {len(reviewed)} 家，"
+            f"名单 {len(report.candidates)} 家；下周起只报与本期相比的变化。</li>"
         )
-    )
-    top_names = "、".join(c["name"] for c in report.candidates[:2]) or "本期无推荐行"
-    conclusions.append(
-        (
-            "",
-            f"<li seq=\"auto\">优先关注<b>{x(top_names)}</b>：按信号强度、资产线索和新鲜度排序居前。</li>",
+    elif report.short_mode:
+        fresh_names = [str(k) for k in delta.get("new_faces") or []]
+        opening = (
+            f"<li seq=\"auto\"><b>本期无新信号</b>：近7天查核 {review_days} 天、复核 {len(reviewed)} 家；"
+            + (
+                f"名单按新面孔规则换进 {len(fresh_names)} 行——{x('、'.join(fresh_names))}"
+                f"（近 {NEW_FACE_COOLDOWN} 期未在榜），其余 {len(report.candidates) - len(fresh_names)} 行与上期一致、证据未变。"
+                if fresh_names
+                else f"名单 {len(report.candidates)} 家与上期一致，证据未变——名单不需要重新看，本周可不动。"
+            )
+            + "</li>"
         )
-    )
+    else:
+        pieces = []
+        if new_signals:
+            pieces.append(f"新增信号 {len(new_signals)} 家")
+        if entered:
+            pieces.append(f"新进 {len(entered)} 行")
+        if left:
+            pieces.append(f"移出 {len(left)} 行")
+        if evidence_changed:
+            pieces.append(f"证据变化 {len(evidence_changed)} 行")
+        if closed_now:
+            pieces.append(f"新增关闭 {len(closed_now)} 家")
+        # 数据面变化也放进第一条：名单没动但库里的数动了，同样是「看得出的变化」。
+        window_delta_map = delta.get("window_delta") or {}
+        for bucket in ("可触达", "已关闭", "待核实", "疑似关闭"):
+            change = window_delta_map.get(bucket)
+            if isinstance(change, int) and change:
+                pieces.append(f"{bucket} {'+' if change > 0 else '−'}{abs(change)}")
+        total_delta = delta.get("total_delta")
+        if isinstance(total_delta, int) and total_delta:
+            pieces.append(f"在库 {'+' if total_delta > 0 else '−'}{abs(total_delta)}")
+        opening = (
+            f"<li seq=\"auto\">近7天查核 {review_days} 天、复核 {len(reviewed)} 家；<b>本期变化</b>："
+            + (x("、".join(pieces)) if pieces else "名单与数据面均无变化")
+            + "。</li>"
+        )
+    conclusions.append(("", opening))
+
+    # 2. 新信号点名：本周真正的新闻，排第一优先级。
+    if new_signals:
+        named = []
+        for item in new_signals[:4]:
+            asset = f"，{item['asset']}" if item.get("asset") else ""
+            named.append(f"<b>{x(item['name'])}</b>（{x(item['tags'])}{x(asset)}）")
+        more = f"（其余 {len(new_signals) - 4} 家同列附录I）" if len(new_signals) > 4 else ""
+        with_asset = sum(1 for item in new_signals if "暂无公开线索" not in str(item.get("asset") or ""))
+        notes = []
+        if with_asset < len(new_signals):
+            notes.append(f"{len(new_signals) - with_asset} 家普通账号权限内暂无公开线索")
+        in_list = [item["name"] for item in new_signals if item["name"] in {c["key"] for c in report.candidates}]
+        tail = (
+            (
+                f"——其中 {'、'.join(in_list)} 走「新面孔」位进了名单"
+                if in_list
+                else "——都不动名单（在跟行按信号强度→资产体量稳定排序，只有队尾的新面孔位换人）"
+            )
+            + ("；" + "；".join(notes) if notes else "")
+            + "；逐家明细见附录I"
+        )
+        conclusions.append(
+            ("new_signal", "<li seq=\"auto\"><b>本期新信号</b>：" + "；".join(named) + x(more) + tail + "</li>")
+        )
+
+    # 3. 名单变动（必报）：与上一次实际发出的稿比。
+    changes = report.list_changes or {}
+    if changes.get("baseline"):
+        new_keys = [str(k) for k in changes.get("new") or []]
+        dropped = [str(k) for k in changes.get("dropped") or []]
+        if new_keys or dropped:
+            detail = []
+            if new_keys:
+                detail.append("新进 " + x("、".join(new_keys)))
+            if dropped:
+                detail.append("移出 " + x("、".join(dropped)))
+            fresh_count = sum(1 for c in report.candidates if c.get("new_face"))
+            conclusions.append(
+                (
+                    "",
+                    "<li seq=\"auto\"><b>名单变动</b>："
+                    f"本期 {len(report.candidates)} 行＝{len(report.candidates) - fresh_count} 行在跟"
+                    f"＋{fresh_count} 行本期新面孔；"
+                    + "；".join(detail)
+                    + "（常驻行不重复点名）。</li>",
+                )
+            )
+        else:
+            conclusions.append(
+                ("list_change", "<li seq=\"auto\"><b>名单变动</b>：与上期一致，无新进或移出。</li>")
+            )
+
+    # 4. 在榜行证据变化：只在真变了的时候点名，且写清 before→after。
+    if evidence_changed:
+        named = []
+        for item in evidence_changed[:4]:
+            named.append(
+                f"<b>{x(item['key'])}</b>（{x(_brief_evidence(item['before']))} → {x(_brief_evidence(item['after']))}）"
+            )
+        more = f"；另有 {len(evidence_changed) - 4} 行变化见 Base" if len(evidence_changed) > 4 else ""
+        conclusions.append(
+            ("evidence_changed", "<li seq=\"auto\"><b>证据变化</b>：" + "；".join(named) + x(more) + "。</li>")
+        )
+
+    # 5. 优先关注（必报项：必给「该看谁」，但首行没换时明确说没换，不装作新发现）。
+    if report.candidates:
+        top_names = "、".join(c["name"] for c in report.candidates[:2])
+        prior_top = str((report.delta.get("prior_first_row") or "")).split("（连续第")[0]
+        current_top = str(report.candidates[0]["key"])
+        if baseline and prior_top:
+            if prior_top == current_top:
+                lead = f"优先关注仍是<b>{x(top_names)}</b>：与上期一致，首行无需重新评估。"
+            else:
+                lead = f"首行换成<b>{x(top_names)}</b>（上期首位 {x(prior_top)}）：按信号强度、资产线索和新鲜度排序居前。"
+        else:
+            lead = f"优先关注<b>{x(top_names)}</b>：按信号强度、资产线索和新鲜度排序居前。"
+        conclusions.append(("", f"<li seq=\"auto\">{lead}</li>"))
+
     conclusions.append(
         (
             "exclusion",
@@ -992,23 +2354,8 @@ def render_xml(report: Report) -> str:
                 f"<li seq=\"auto\">{x('、'.join(report.override_groups))}引用 2026-11-18 人工快照，非实时事实，使用前必须复核。</li>",
             )
         )
-    changes = report.list_changes or {}
-    if changes.get("baseline"):
-        new_keys = [str(k) for k in changes.get("new") or []]
-        dropped = [str(k) for k in changes.get("dropped") or []]
-        if new_keys or dropped:
-            detail = []
-            if new_keys:
-                detail.append("新进 " + x("、".join(new_keys)))
-            if dropped:
-                detail.append("移出 " + x("、".join(dropped)))
-            conclusions.append(
-                ("", f"<li seq=\"auto\"><b>名单变动</b>：" + "；".join(detail) + "（常驻行不重复点名）。</li>")
-            )
-        else:
-            conclusions.append(
-                ("list_change", "<li seq=\"auto\"><b>名单变动</b>：与上期一致，无新进或移出。</li>")
-            )
+    # 2026-12-09 余总要求：以前接触过、现在又出险的企业提到正文靠前（2026-12-10 起附录那节已删）。
+    parts.extend(_prior_xml(report))
     parts.extend(["<h2>本周结论</h2>", "<ol>"])
     for key, html in conclusions:
         if key and key in report.suppressed_news:
@@ -1061,7 +2408,24 @@ def render_xml(report: Report) -> str:
 
     parts.append('<h2 folded="true">名单详情（逐家展开）</h2>')
     known_groups = {name for name, _ in GROUP_MARKS}
-    for index, candidate in enumerate(report.candidates, 1):
+    if report.short_mode and report.candidates:
+        prior_html = (
+            f'<a href={quoteattr(report.prior_document_url)}>上期文档</a>'
+            if report.prior_document_url
+            else "上期文档"
+        )
+        fresh_count = sum(1 for c in report.candidates if c.get("new_face"))
+        keep = len(report.candidates) - fresh_count
+        parts.append(
+            f"<p>本期 {fresh_count} 行新面孔（下方展开）；其余 {keep} 行与上期一致，"
+            f"不再重复展开——逐家明细见{prior_html}或附录B 信号池 Base。</p>"
+        )
+    expanded_rows = [
+        (index, candidate)
+        for index, candidate in enumerate(report.candidates, 1)
+        if not report.short_mode or candidate.get("new_face")
+    ]
+    for index, candidate in expanded_rows:
         affiliation = candidate.get("group_affiliation", "")
         suffix = f"（{affiliation}成员）" if candidate["kind"] == "single" and affiliation in known_groups else ""
         parts.append(f'<h3 folded="true">{index}. {x(candidate["name"] + suffix)}</h3>')
@@ -1074,6 +2438,8 @@ def render_xml(report: Report) -> str:
                 f"<li><b>信号</b>：{x(candidate['evidence'])}</li>",
                 f"<li><b>资产</b>：{x(candidate['asset'])}</li>",
                 f"<li><b>负债</b>：{x(candidate['debt'])}</li>",
+                # 2026-12-10 用户定版：这家是谁的、做过哪些项目，并进详情，不单列一节。
+                *_equity_lines(report, candidate),
                 f"<li><b>时机</b>：信号日期 {x(candidate['signal_date'] or '待核')}；{x(candidate['window'])}，触达前仍须核程序现状。</li>",
                 f"<li><b>建议动作</b>：{x(action)}</li>",
                 "</ul>",
@@ -1081,7 +2447,8 @@ def render_xml(report: Report) -> str:
         )
         if candidate["manual_snapshot"]:
             parts.append(
-                "<p><b>人工快照提醒：</b>本行行文引用 2026-11-18 人工快照，非实时事实，必须复核后再用于触达。</p>"
+                "<p><b>数据来源提醒：</b>本行数字是 2026-11-18 照企查查页面手工抄录的，不是系统现查；"
+                "谈之前请回页面逐项核对。</p>"
             )
     if not report.candidates:
         parts.append("<p>本期无可展开推荐企业。</p>")
@@ -1091,15 +2458,71 @@ def render_xml(report: Report) -> str:
             '<h2 folded="true">附录</h2>',
             '<h3 folded="true">附录A 方法与口径</h3>',
             (
-                "<p>库内每家企业按公开信号打综合分用于排序（商票在榜、被执行、失信等 12 类信号加权，按信号日期衰减重算），"
-                "分数明细见 Base 每行「信号明细」；名单排序＝①信号强度 → ②同强度按资产体量（T1→T5，同档比数值；"
-                "查核无线索次之，未查核最后——未查核≠无资产）→ ③再同按信号新鲜度。同集团只列一行；"
+                f"<p><b>排序口径</b>（2026-12-07 定版）：每家企业算一个 0–100 的总分，"
+                f"＝100 ×（信号新鲜度×{TOTAL_WEIGHTS[0]:.2f} ＋ 资产体量×{TOTAL_WEIGHTS[1]:.2f} "
+                f"＋ 司法压力×{TOTAL_WEIGHTS[2]:.2f}），三项各自归一到 0–1 后加权求和，"
+                "外加本期变化加成（本周新查核且出现司法信号 +"
+                f"{FRESH_SIGNAL_BONUS:g}，证据有更新 +{EVIDENCE_CHANGED_BONUS:g}，"
+                f"连续 ≥3 期无变化 −{STALE_PENALTIES[1][1]:g}，≥5 期 −{STALE_PENALTIES[0][1]:g}）。</p>"
+                "<p><b>三项怎么算</b>：①<b>信号新鲜度</b>＝按「查核日期」以 60 天半衰期衰减、再乘窗口状态系数"
+                "（可触达 1.0、待核实/疑似关闭 0.5、已关闭 0）；只算衰减，不含基础分——"
+                "全库基础分几乎恒为 10，算进来会让这一轴退化成纯时钟。"
+                "衰减起点用查核日期而不是信号日期：票交所月榜月更，同一批数百家的信号日期是同一个发布日，"
+                "按它衰减等于给全库打同一个折扣、排不出先后；查核日期才是我们真正碰过这家企业的日子。"
+                "还没有查核日期的退回信号日期，不会因此白拿满分。"
+                f"②<b>资产体量</b>＝{TIER_VALUE['T1']:.1f}/{TIER_VALUE['T2']:.1f}/{TIER_VALUE['T3']:.1f}/"
+                f"{TIER_VALUE['T4']:.1f}/{TIER_VALUE['T5']:.1f}（T1→T5）为主，同档内按预估价值的数量级微调；"
+                f"未查核但已有线索的按 {PENDING_TIER_VALUE:.2f} 计——未查核≠无资产，但也不压过任何已核档；"
+                "完全无线索的记 0。预估 ≥1000 亿凡属企查查免费页口径（疑关联方资产混入）一律压到 10 亿参与排序，"
+                "不当真实体量引用。"
+                f"③<b>司法压力</b>＝（被执行×{JUDICIAL_WEIGHTS['executed']:g} ＋终本×{JUDICIAL_WEIGHTS['finished']:g} "
+                f"＋失信×{JUDICIAL_WEIGHTS['dishonest']:g} ＋限高×{JUDICIAL_WEIGHTS['limited']:g}），"
+                f"再做软饱和 x/(x+{JUDICIAL_K:g})——越往上越难加分但不封顶，"
+                "避免重灾户全撞满分而分不出高下。</p>"
+                "<p><b>集团聚合</b>：新鲜度与资产取最强成员，司法压力对全组成员求和后软饱和"
+                "（20 家成员各背 5 条被执行，压力大于 1 家背 100 条）。同集团只列一行；"
                 "自身有在榜信号且已查有资产的成员按自身事实单列。衰减只影响排序，不写回 Base。</p>"
+                "<p><b>在榜期数口径</b>：「连续第 N 期在榜」按本地名单留档逐周计数（留档含 W4 及以后，W4 名单按当周实际发出的稿回填；"
+                "W1–W3 未留档不计入，故该数字是下限而不是绝对期数）。</p>"
+                f"<p><b>名单构成口径</b>（2026-12-09 定版）：共 {MAX_ROWS} 行＝至多 {MAX_ROWS - NEW_FACE_SLOTS} 行在跟"
+                f"（上期已在榜、继续跟进）＋至少 {NEW_FACE_SLOTS} 行「本期新面孔」（近 {NEW_FACE_COOLDOWN} 期未上过榜、"
+                "按同一套排序从候补里取头部）。目的是不让名单一周一周复读同一批：每期至少有 "
+                f"{NEW_FACE_SLOTS} 行是新出现的，换出去的行在本期「名单变动」里照常报移出。"
+                "另有<b>一个高分补位</b>：候补里排在后面但本期总分严格高于最弱一行在跟的新面孔，"
+                "可以顶掉那一行——此时名单变成本期 6 行在跟 ＋ 4 行新面孔（余总 12-09 原话「这期应该是 4 个」）。"
+                "只顶一行，新面孔不整批替换在跟行，既有在跟行的排序与判断不动。</p>"
+                f"<p><b>集团行与公司行配比</b>（2026-12-07 定版）：集团行至多 {GROUP_ROW_CAP} 行，"
+                f"其余 {MAX_ROWS - GROUP_ROW_CAP} 行留给单家主体。集团行是聚合信号，一行代表 20–30 家成员，"
+                "占满名单会让读者通篇看到「某某系」却拿不到可联系的具体主体；反过来这是上限不是下限——"
+                "某周有信号的集团不足 3 个时，由公司行补满，不为了凑数把「无新信号」的集团行拉进来。</p>"
+                "<p><b>零司法信号不进名单</b>（2026-12-07 定版）：被执行/终本/失信/限高四项"
+                "**都已有计数且全为 0** 的企业，不进名单，转「名单外重点观察」。理由是零诉讼不是预重整窗口——"
+                "商票刚逾期、还没进司法程序，这时候去谈预重整没有着力点；等真出现任一司法信号会自动回到名单。"
+                "集团行按全组成员司法点数之和判。**缺字段不等于 0**：司法标签里只有「现存无执行中案件」"
+                "这类定性话术、没有四项计数的记录，视为「未核实」，照常参与排序，不适用本门槛。</p>"
+                "<p><b>有破产申请的不按可触达列名</b>（2026-12-09 定版）：查核记录里写「破产申请 N 起」"
+                "且 N>0 的企业，即使 Base 窗口状态仍是「可触达」，也不进名单，转「名单外重点观察」并逐步写明。"
+                "理由是「可触达」的前提是还没进破产程序——破产一旦受理，谈的对手变成管理人、"
+                "处置节奏由法院和债权人会议决定，这时候按普通债权上门谈是白跑；"
+                "而能从预重整里拿到的东西，也只有程序内的债权人才谈得上。"
+                "**只报数不下结论**：页面写的是「破产申请」不是「已受理」，所以口径是先核破产审查案号与受理裁定："
+                "已受理的转程序内跟踪（附录D，找管理人）；未受理或已撤回的，回到名单按普通债权谈。"
+                "破产申请为 0、或记录里根本没有这一项（早期记录没查过）的，照常参与排序——"
+                "「没查」不等于「没有」。集团行不因单个成员被摘出，改为在该行动作里点出是哪家成员、核什么。</p>"
             ),
             (
                 "<p><b>已知局限</b>：① 12 类信号源中目前仅 A 类（票交所名单、被执行类、集团反查联动）在产生数据，"
                 "其余信号源接入后排序会变细；② 分数反映当前信号接入深度，不等于企业实际危险程度；"
-                f"③ 资产数据为普通账号权限内可查口径，已逐家核实 {report.reviewed_count} 家/在库 {report.stats['total']} 家，覆盖持续扩大。</p>"
+                f"③ 资产数据为普通账号权限内可查口径，已逐家核实 {report.reviewed_count} 家/在库 {report.stats['total']} 家，覆盖持续扩大。"
+                + (
+                    f"④ 司法标签有 {len(report.unparsed_judicial)} 家写了数字但不是「执x/终x/失x/限x」写法，"
+                    "解析不到、当期按 0 司法压力计，排序偏低："
+                    + "、".join(report.unparsed_judicial[:5])
+                    + ("等" if len(report.unparsed_judicial) > 5 else "")
+                    + "。</p>"
+                    if report.unparsed_judicial
+                    else "</p>"
+                )
             ),
             '<h3 folded="true">附录B 信号池 Base</h3>',
             f"<bookmark name=\"信号池 Base（全部 {report.stats['total']} 条明细、分数构成、信号日期）\" href={quoteattr(BASE_URL)}/>",
@@ -1107,6 +2530,21 @@ def render_xml(report: Report) -> str:
             (
                 f"<p>每天 09:30 一批、每次 ≤20 家（普通账号防风控；2026-12-01 起每天跑）；累计逐家核实 {report.reviewed_count} 家。"
                 "后续以财产线索为主信号逐批查核；中登网不脚本化，周报不依赖特殊账号权限。</p>"
+            ),
+            (
+                "<p><b>本期复核点名</b>："
+                + (
+                    x(
+                        "；".join(
+                            f"{item['name']}（{item['tags']}，{item['asset']}）"
+                            for item in report.reviewed_this_week[:12]
+                        )
+                    )
+                    + (f"；另有 {len(report.reviewed_this_week) - 12} 家见 Base" if len(report.reviewed_this_week) > 12 else "")
+                    if report.reviewed_this_week
+                    else "近7天无复核记录"
+                )
+                + "</p>"
             ),
             '<h3 folded="true">附录D 程序内跟踪</h3>',
             "<p>已进入破产程序的企业文书动态在库跟踪（仅作方法回测，不在商机名单）；触达前必核程序现状。</p>",
@@ -1116,10 +2554,29 @@ def render_xml(report: Report) -> str:
             "<ol>",
         ]
     )
+    parts.append(
+        "<li seq=\"auto\">「财产线索 N 条／预估 X 亿」是企查查页面的聚合展示口径：它把股东注入的资产、"
+        "集团关联方、项目公司的财产一起算到这家公司名下，不等于这家公司自己名下能被债权人处置的财产。"
+        "核这个数能不能当资产用，只看两样——自有司法标的（被执行、终本、失信、限高的金额）"
+        "和自有资产（司法拍卖、询价评估标的）。</li>"
+    )
+    parts.append(
+        "<li seq=\"auto\">页面数远大于自有标的，通常落在三种情形："
+        "①资产在股东或集团名下——项目公司是空壳、员工个位数，被执行人其实是母公司，房企项目公司最常见；"
+        "②资产是政府注入的公益性资产——城投、国企子公司名下有路桥管网在建工程，法律上不能查封拍卖；"
+        "③线索混入关联方——同一实控人、同一集团的财产被一起挂到这家公司名下。"
+        "三种情形下，那个「预估 X 亿」都不是能拿来谈对价的数。</li>"
+    )
     if report.flagged:
         parts.extend(
-            f"<li seq=\"auto\">{x(item['name'])}：{x(item['reason'])}，核实前不参与名单排序。</li>"
+            f"<li seq=\"auto\">{x(item['name'])}：{x(item.get('detail') or item['reason'])}。"
+            "按自有口径重估后不进名单、不参与排序。</li>"
             for item in report.flagged
+        )
+        parts.append(
+            "<li seq=\"auto\">这几家要谈就直接找真正的资产持有人（母公司或项目公司），"
+            "并先查资产是否已被其他债权人查封、是否属于不能处置的公益性资产；"
+            "对着空壳主体谈，谈不出结果。</li>"
         )
     else:
         parts.append("<li seq=\"auto\">本期未命中存疑排除规则。</li>")
@@ -1140,16 +2597,48 @@ def render_xml(report: Report) -> str:
         )
     else:
         parts.append("<p>本周无新增关闭记录。</p>")
+    pending_close = (report.delta or {}).get("pending_close") or []
+    if pending_close:
+        parts.append(
+            "<p><b>待回写</b>：以下企业在最近查核中已判定注销/吊销，但 Base 的窗口状态仍是原值，"
+            "所以仍计入上方的「可触达」，也不在商机名单内——"
+            + x("、".join(pending_close))
+            + f"（共 {len(pending_close)} 家）。查数端回写窗口状态后会自动归位到「已关闭」。</p>"
+        )
     if report.override_groups:
         parts.extend(
             [
-                '<h3 folded="true">附录H 人工快照复核</h3>',
+                '<h3 folded="true">附录H 手工抄录的数据（谈之前核对）</h3>',
                 (
-                    f"<p>{x('、'.join(report.override_groups))}使用 2026-11-18 人工快照，非实时事实，必须逐字段复核；"
-                    "未复核前不得静默当作最新情况。</p>"
+                    f"<p>{x('、'.join(report.override_groups))}这一行不是从信号池查出来的，是 2026-11-18 "
+                    "照企查查页面手工合并抄录的——集团成员几十家、Base 里口径不一，只能人工并成一行。"
+                    "因此三件事要说清：①这一行的数字是 11-18 那天的，今天可能已经变了；"
+                    "②成员家数、执行标的、财产线索金额，谈之前都要回企查查逐项核对；"
+                    "③本报告只能保证「那天页面上是这么写的」，不能保证现在还是。"
+                    "等这一行并入信号池实时口径，本附录会自动消失。</p>"
                 ),
             ]
         )
+    if report.new_signal_rows:
+        parts.append('<h3 folded="true">附录I 本期新信号（未进名单）</h3>')
+        parts.append(
+            "<p>本期查核才出现的司法记录。名单仍按「信号强度 → 资产体量」稳定排序，"
+            "不因新信号换人；这里单列给判断用，是否跟进由你定（触达前必核程序现状）。</p>"
+        )
+        parts.append("<ul>")
+        for row in report.new_signal_rows[:20]:
+            mark = "（本期已进名单）" if row["on_list"] else ""
+            parts.append(
+                f"<li><b>{x(row['name'])}</b>{x(mark)}：{x(row['evidence'])}；"
+                f"负债 {x(row['debt'])}；{x(row['asset'])}；信号日期 {x(row['signal_date'] or '待核')}；"
+                f"建议 {x(row['action'])}"
+                f"（<a href={quoteattr(row['qcc_url'])}>{x(row['qcc_label'])}</a>）</li>"
+            )
+        if len(report.new_signal_rows) > 20:
+            parts.append(f"<li>另有 {len(report.new_signal_rows) - 20} 家见附录B 信号池 Base。</li>")
+        parts.append("</ul>")
+    # 2026-12-10 用户：「附录J可以去掉了」。旧卷信息已在正文「存量接洽主体再度出险」逐家给出，
+    # 附录不再重复一遍全量索引。
     xml = "\n".join(parts)
     try:
         ET.fromstring("<root>" + xml + "</root>")
@@ -1447,6 +2936,8 @@ def dry_run_report(
             _read_only_history(cfg, LIST_HISTORY_FILE),
             _read_only_history(cfg, EVIDENCE_HISTORY_FILE),
             _read_only_history(cfg, NEWS_HISTORY_FILE),
+            _read_only_history(cfg, LAST_SENT_FILE),
+            load_project_index(cfg),
         )
     )
     xml_filename = f"weekly_w{week}_{run_id}.xml"
@@ -1459,6 +2950,17 @@ def dry_run_report(
             "stale_rows": report.stale_rows,
             "list_changes": report.list_changes,
             "suppressed_news": sorted(report.suppressed_news),
+            "short_mode": report.short_mode,
+            "change_summary": {
+                "baseline": bool(report.delta.get("baseline")),
+                "reviewed": len(report.reviewed_this_week),
+                "new_signals": [item["name"] for item in report.delta.get("new_signals") or []],
+                "changed": [item["name"] for item in report.delta.get("changed") or []],
+                "entered": report.delta.get("entered") or [],
+                "left": report.delta.get("left") or [],
+                "evidence_changed": [item["key"] for item in report.delta.get("evidence_changed") or []],
+                "prior_document_url": report.prior_document_url,
+            },
             "xml_filename": xml_filename,
             "xml": report.xml,
             "summary_preview": report.summary.replace("{document_url}", "<docs +create 返回的 document.url>"),
@@ -1578,10 +3080,31 @@ def _commit_news_history(cfg: Config, week: int, news_items: dict[str, str]) -> 
     _atomic_write_json(path, history)
 
 
+def _write_last_sent(cfg: Config, ledger: dict[str, Any]) -> None:
+    """记录「周四 16:00 那一版周报」，作为下期对比基线。
+
+    2026-12-09 用户定版：只有计划任务那一版推进基线。界面上点「立即运行」是预览，
+    不写这个文件——否则预览稿会被当成下期基线，点一次换掉 3 行在跟企业，再点又换 3 行。
+    同周重发（--r2）仍覆盖：它在周四 16:00±30 分窗口内，属于正式稿的重发。
+    """
+    payload = {
+        "week": ledger.get("week"),
+        "issue_date": ledger.get("issue_date"),
+        "run_id": ledger.get("run_id"),
+        "document_url": ledger.get("document_url") or "",
+        "sent_at": now_shanghai().isoformat(timespec="seconds"),
+        "list_keys": list(ledger.get("list_keys") or []),
+        "evidence_map": dict(ledger.get("evidence_map") or {}),
+        "news_items": dict(ledger.get("news_items") or {}),
+        "digests": dict(ledger.get("digests") or {}),
+        "window_stats": dict(ledger.get("window_stats") or {}),
+        "short_mode": bool(ledger.get("short_mode")),
+    }
+    _atomic_write_json(cfg.state_dir / LAST_SENT_FILE, payload)
+
+
 def _commit_week_histories(cfg: Config, week: int, ledger: dict[str, Any]) -> None:
-    """同一周只提交一次三份历史；重复发送不改写当周的对比口径。"""
-    if str(week) in (_read_only_history(cfg, LIST_HISTORY_FILE) or {}):
-        return
+    """周历史留档：同一周以最后一次发送为准（早先的草稿不得成为当周口径）。"""
     _commit_list_history(cfg, week, ledger.get("list_keys", []))
     _commit_evidence_history(cfg, week, ledger.get("evidence_map") or {})
     _commit_news_history(cfg, week, ledger.get("news_items") or {})
@@ -1665,6 +3188,16 @@ def _send_dm(
     return _message_id(result.payload)
 
 
+def _inside_schedule_window(as_of: datetime) -> bool:
+    """当前时刻是否落在周四 16:00 ± 容差窗口内（=计划任务马上也会跑）。"""
+    local = as_of.astimezone(TZ)
+    if local.weekday() != SCHEDULE_WEEKDAY:
+        return False
+    minutes = local.hour * 60 + local.minute
+    slot = SCHEDULE_HOUR * 60 + SCHEDULE_MINUTE
+    return abs(minutes - slot) <= SCHEDULE_TOLERANCE_MIN
+
+
 def resolve_trigger(as_of: datetime, mode: str = "auto") -> str:
     """判断本次执行是计划触发还是一次性手动运行。
 
@@ -1690,6 +3223,7 @@ def execute_weekly(
     *,
     mode: str = "auto",
     process_runner: Callable[..., Any] = subprocess.run,
+    prefetch_realestate: bool = False,
 ) -> dict[str, Any]:
     """真实执行路径；本实现任务的测试只用假 process_runner。"""
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
@@ -1785,15 +3319,42 @@ def execute_weekly(
                         "week": week,
                         "message_id": message_id,
                     }
-                report = finalize_report(
-                    build_report(
-                        records,
-                        as_of,
-                        _read_only_history(cfg, LIST_HISTORY_FILE),
-                        _read_only_history(cfg, EVIDENCE_HISTORY_FILE),
-                        _read_only_history(cfg, NEWS_HISTORY_FILE),
-                    )
-                )
+                report = compose_report(cfg, records, as_of)
+                if prefetch_realestate:
+                    # 2026-12-14 用户定版：出周报前先用企查查 MCP 官方接口复核名单上的十家
+                    # （股权穿透／集团归属／开发项目）。runner 不能调 MCP，所以在此暂停：
+                    # 名单已冻结在 fetched 快照里，Agent 补完事实账再不带开关续跑，零漂移。
+                    rows = _realestate_roster(report, cfg)
+                    prefetch_name = f"realestate_prefetch_{dm_key}.json"
+                    payload = {
+                        "kind": "realestate_prefetch",
+                        "run_id": run_id,
+                        "week": week,
+                        "as_of": as_of.date().isoformat(),
+                        "ledger": ledger_name,
+                        "snapshot_filename": ledger.get("snapshot_filename"),
+                        "rows": rows,
+                        "need": [row["name"] for row in rows if row.get("need")],
+                        "howto": (
+                            "逐家调企查查 MCP（get_actual_controller / get_shareholder_info / "
+                            "get_land_grant_info），写批次 JSON 后执行 "
+                            "python realestate_prefetch.py merge --input <批次>，"
+                            "再跑 weekly_local.py --execute（不带 --prefetch-realestate）续点出稿。"
+                        ),
+                    }
+                    _atomic_write_json(artifacts / prefetch_name, payload)
+                    return {
+                        "result": "realestate_prefetch_required",
+                        "trigger": trigger,
+                        "run_id": run_id,
+                        "week": week,
+                        "issue_date": issue,
+                        "as_of": as_of.date().isoformat(),
+                        "candidate_count": len(report.candidates),
+                        "prefetch_file": str(artifacts / prefetch_name),
+                        "need": payload["need"],
+                        "rows": rows,
+                    }
                 xml_filename = f"weekly_w{week}_{dm_key}.xml"
                 _atomic_write_text(artifacts / xml_filename, report.xml + "\n")
                 summary = report.summary
@@ -1809,10 +3370,10 @@ def execute_weekly(
                     list_keys=list_keys,
                     candidate_count=len(report.candidates),
                     manual_snapshot_groups=report.override_groups,
-                    evidence_map={
-                        c["key"]: str(c.get("evidence_short") or c.get("evidence") or "")
-                        for c in report.candidates
-                    },
+                    short_mode=report.short_mode,
+                    digests=report.digests,
+                    window_stats={"total": report.stats["total"], "win": report.stats["win"]},
+                    evidence_map=dict(report.evidence_map or {}),
                     news_items=dict(report.news_items or {}),
                 )
             # docs +create 没有幂等键：先落 attempt，崩溃后宁可人工核查也不盲目重建。
@@ -1843,12 +3404,31 @@ def execute_weekly(
             summary = ledger["summary"]
 
         message = summary.replace("{document_url}", ledger["document_url"])
+        if adhoc:
+            message = PREVIEW_PREFIX + message
         message_id = _send_dm(cfg, message, dm_key, process_runner)
-        ledger = _transition(ledger_path, ledger, "dm_sent", message_id=message_id)
-        # 一次性运行不推进三份历史，避免占用当周、影响随后的计划任务。
-        # 计划任务同一周只提交一次：重复发送再建文档、再发私聊，但不改写当周的对比口径。
+        # 2026-12-09 定版（用户要求）：只有周四 16:00 那一版计划任务推进对比基线。
+        # 界面上点「立即运行」只是预览，照常建文档、发私聊，但不动 last_sent.json——
+        # 否则预览稿会被当成下期基线，点一次就换掉 3 行在跟企业，再点一次又换 3 行，
+        # 名单被连推若干个轮换周期（2026-12-09 连点两次即是如此）。
+        baseline_updated = bool(ledger.get("report_kind") == "weekly_report" and not adhoc)
+        ledger = _transition(
+            ledger_path,
+            ledger,
+            "dm_sent",
+            message_id=message_id,
+            preview=bool(adhoc),
+            baseline_updated=baseline_updated,
+        )
+        if baseline_updated:
+            _write_last_sent(cfg, ledger)
+        # 周历史只做留档（按最后一次发送覆盖当周），一次性运行不写，避免占用当周。
         if ledger.get("report_kind") == "weekly_report" and not adhoc:
             _commit_week_histories(cfg, week, ledger)
+        # 2026-12-10 教训：adhoc 与计划任务会各发一条。当天 15:50 手动出稿、16:00 计划任务
+        # 又自己跑了一次，结果两份文档、两条私聊、一周名单推了两轮。这里不拦（重发是正当需求），
+        # 但把「计划任务随后还会再发一份」这件事显式回报给调用方，别让模型以为已经收工。
+        pending = bool(adhoc and _inside_schedule_window(as_of))
         return {
             "result": "weekly_report_sent",
             "trigger": trigger,
@@ -1856,6 +3436,18 @@ def execute_weekly(
             "week": week,
             "document_url": ledger["document_url"],
             "message_id": message_id,
+            "schedule_pending": pending,
+            **(
+                {
+                    "schedule_note": (
+                        "本次是一次性运行，但正落在周四 16:00±"
+                        f"{SCHEDULE_TOLERANCE_MIN} 分窗口内：计划任务稍后还会再发一份，"
+                        "会另建文档、另发私聊；要么等它出最终稿，要么先跟用户说清再手动出。"
+                    )
+                }
+                if pending
+                else {}
+            ),
         }
 
 
@@ -1877,6 +3469,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--state-dir", type=Path, default=STATE_DIR, help="真实执行状态目录；dry-run 不使用")
     parser.add_argument("--lark-cli", default=LARK_CLI)
+    parser.add_argument(
+        "--prefetch-realestate",
+        action="store_true",
+        help="只冻结本期名单并吐出「十家待复核清单」（含穿透/系属/项目缺口），不渲染、不发私聊；"
+        "补完 state/realestate_facts.json 后去掉本开关再跑 --execute 续点出稿",
+    )
     return parser
 
 
@@ -1885,6 +3483,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     cfg = Config(lark_cli=args.lark_cli, state_dir=args.state_dir)
     try:
         as_of = parse_as_of(args.as_of)
+        if args.prefetch_realestate and not args.execute:
+            raise WeeklyError("--prefetch-realestate 只能和 --execute 一起用；dry-run 不取真实名单")
         if args.dry_run:
             result = dry_run_report(
                 cfg,
@@ -1895,7 +3495,12 @@ def main(argv: Sequence[str] | None = None) -> int:
         else:
             if args.fixture:
                 raise WeeklyError("--execute 不接受 fixture；离线验证请用 --dry-run offline")
-            result = execute_weekly(cfg, as_of, mode=args.trigger)
+            result = execute_weekly(
+                cfg,
+                as_of,
+                mode=args.trigger,
+                prefetch_realestate=args.prefetch_realestate,
+            )
         print(json.dumps(result, ensure_ascii=False, indent=2))
         return 0
     except (WeeklyError, OSError, ValueError) as exc:

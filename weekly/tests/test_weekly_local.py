@@ -6,6 +6,7 @@ import json
 import os
 import shutil
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from types import SimpleNamespace
@@ -125,7 +126,7 @@ class WeeklyLocalTests(unittest.TestCase):
         )
         self.assertEqual([r["record_id"] for r in ordered], ["rec_alpha", "rec_beta"])
         older = copy.deepcopy(alpha)
-        older["信号日期"] = "2026-11-01"
+        older["查核日期"] = "2026-11-01"
         self.assertLess(wl.decayed_score(older, AS_OF), wl.decayed_score(alpha, AS_OF))
 
     def test_flagged_excluded_and_put_in_observation(self):
@@ -138,7 +139,8 @@ class WeeklyLocalTests(unittest.TestCase):
         report = wl.build_report(fixture_records(), AS_OF)
         langji = next(c for c in report.candidates if c["key"] == "朗基系")
         self.assertTrue(langji["manual_snapshot"])
-        self.assertIn("2026-11-18 人工快照", report.xml if report.xml else wl.render_xml(report))
+        self.assertIn("2026-11-18", report.xml if report.xml else wl.render_xml(report))
+        self.assertIn("手工抄录", report.xml if report.xml else wl.render_xml(report))
         own = next(c for c in report.candidates if c["key"] == "成都空港一心湖建设有限公司")
         self.assertEqual(own["kind"], "single")
         airport_watch = next(o for o in report.observations if o["name"] == "空港系")
@@ -163,7 +165,9 @@ class WeeklyLocalTests(unittest.TestCase):
     def test_xml_layout_five_columns_links_details_and_folded_appendix(self):
         report = wl.finalize_report(wl.build_report(fixture_records(), AS_OF))
         root = wl.ET.fromstring("<root>" + report.xml + "</root>")
-        self.assertEqual(len(root.findall("callout")), 3)
+        # 2026-12-10 定版：房企的集团归属与开发项目并进「名单详情」，正文只剩 📌/📊/👀 三个 callout
+        emojis = [c.get("emoji") for c in root.findall("callout")]
+        self.assertEqual(emojis, ["📌", "📊", "👀"])
         self.assertEqual(len(root.findall("table/thead/tr/th")), 5)
         self.assertEqual(len(root.findall("table/tbody/tr")), len(report.candidates))
         self.assertEqual(len(root.findall("table/tbody/tr/td/p/a")), len(report.candidates))
@@ -174,44 +178,120 @@ class WeeklyLocalTests(unittest.TestCase):
         self.assertNotIn("<h3>", appendix)
         self.assertIn("<bookmark", appendix)
         self.assertNotIn("<h1>", report.xml)
-        self.assertIn("2026-11-18 人工快照，非实时事实，必须复核", report.xml)
+        self.assertIn("2026-11-18 照企查查页面手工合并抄录", report.xml)
+
+    def test_realestate_details_fold_into_company_sections(self):
+        """2026-12-10 定版：集团归属／直接股东／实际控制人／开发项目并进「名单详情」，
+        不再单列正文一节，也不出现余总的口语标题。"""
+        report = wl.finalize_report(wl.build_report(fixture_records(), AS_OF))
+        self.assertTrue(report.candidates)
+        candidate = report.candidates[0]
+        report.realestate = [
+            {
+                "name": candidate["name"],
+                "qcc_name": candidate.get("qcc_name") or "",
+                "key": candidate["key"],
+                "kind": "single",
+                "faction": "某集团系（实际控制人为张三）",
+                "holder": "某某控股有限公司 持股 100%（认缴 5000 万元）",
+                "controller": "张三（总持股比例 16.4419%，表决权比例 100%）",
+                "projects": ["2019-06-11 受让 某地块（城镇住宅，面积 100 ㎡，成交 200 万元）"],
+                "caution": "交易对价以最新工商登记及司法材料为准。",
+                "as_of": "2026-12-10",
+            }
+        ]
+        xml = wl.render_xml(report)
+        self.assertIn("<b>股权</b>：集团归属 某集团系", xml)
+        self.assertIn("直接股东 某某控股有限公司 持股 100%", xml)
+        self.assertIn("实际控制人 张三（总持股比例 16.4419%，表决权比例 100%）", xml)
+        self.assertIn("<b>开发项目</b>：2019-06-11 受让 某地块", xml)
+        self.assertIn("来源 企查查", xml)
+        detail_start = xml.index("名单详情（逐家展开）")
+        self.assertGreater(xml.index("<b>股权</b>"), detail_start)
+        self.assertLess(xml.index("<b>股权</b>"), xml.index('<h2 folded="true">附录</h2>'))
+        # 只有登记过的那一家出现，其余候选不多写一行
+        self.assertEqual(xml.count("<b>股权</b>"), 1)
+        self.assertNotIn("房企两问", xml)
+        self.assertNotIn("他爹", xml)
 
     def test_reference_revision37_structure_contract(self):
+        """2026-12-09 余总改版后的正文骨架（老样板 revision 37 只比对开头）。
+
+        改版把 🔁「以前接触过、现在又出险的」提到「本周结论」之前；
+        2026-12-10 又把房企的集团归属／开发项目并进「名单详情」，正文不再单列一节，
+        所以正文序列又回到 revision 37 的形状（多出的是 🔁，只在有旧卷时出现）。
+        """
         reference_doc = json.loads((ROOT / "fixtures" / "reference_weekly.json").read_text(encoding="utf-8"))
         self.assertEqual(reference_doc["data"]["document"]["revision_id"], 37)
         reference = wl.ET.fromstring("<root>" + reference_doc["data"]["document"]["content"] + "</root>")
         report = wl.finalize_report(wl.build_report(fixture_records(), AS_OF))
         generated = wl.ET.fromstring("<root>" + report.xml + "</root>")
-        expected_prefix = ["title", "p", "callout", "callout", "h2", "ol", "h2", "table", "p", "callout", "h2"]
-        self.assertEqual([e.tag for e in list(reference)[:11]], expected_prefix)
-        self.assertEqual([e.tag for e in list(generated)[:11]], expected_prefix)
-        expected_callouts = [
-            ("📌", "rgb(240,244,255)", "rgb(130,167,252)"),
-            ("📊", "rgb(240,251,239)", "rgb(142,224,133)"),
-            ("👀", "rgb(254,255,240)", "rgb(255,242,88)"),
+        head = ["title", "p", "callout", "callout"]
+        self.assertEqual([e.tag for e in list(reference)[:4]], head)
+        self.assertEqual([e.tag for e in list(generated)[:4]], head)
+        expected_prefix = [
+            "title", "p", "callout", "callout", "h2", "ol", "h2", "table", "p",
+            "callout", "h2",
         ]
-        for root in (reference, generated):
-            self.assertEqual(
-                [(c.get("emoji"), c.get("background-color"), c.get("border-color")) for c in root.findall("callout")],
-                expected_callouts,
-            )
-            self.assertEqual([c.get("width") for c in root.findall("table/colgroup/col")], ["150", "235", "200", "150", "85"])
-            self.assertTrue(all(th.get("vertical-align") == "top" and th.find("p") is not None for th in root.findall("table/thead/tr/th")))
-            self.assertTrue(all(td.get("vertical-align") == "middle" and td.find("p") is not None for td in root.findall("table/tbody/tr/td")))
-            details = next(h for h in root.findall("h2") if h.text == "名单详情（逐家展开）")
-            self.assertEqual(details.get("folded"), "true")
-            appendix = next(h for h in root.findall("h2") if h.text == "附录")
-            self.assertEqual(appendix.get("folded"), "true")
-            for heading in root.findall("h3"):
-                self.assertEqual(heading.get("folded"), "true")
-            self.assertIsNotNone(root.findall("callout")[2].find("ul"))
-            self.assertEqual(len(root.findall("callout")[1].findall("p/b")), 5)
+        self.assertEqual([e.tag for e in list(generated)[: len(expected_prefix)]], expected_prefix)
+        self.assertEqual(
+            [h.text for h in generated.findall("h2")][:3],
+            ["本周结论", "本周商机名单（速览）", "名单详情（逐家展开）"],
+        )
+        # 2026-12-10 用户定版：房企的集团归属与开发项目并进详情，不再单列正文一节
+        self.assertNotIn("房企两问", report.xml)
+        self.assertNotIn("他爹", report.xml)
+        self.assertEqual([c.get("emoji") for c in generated.findall("callout")], ["📌", "📊", "👀"])
+        seen = {c.get("emoji"): c for c in generated.findall("callout")}
+        expected_callouts = {
+            "📌": ("rgb(240,244,255)", "rgb(130,167,252)"),
+            "📊": ("rgb(240,251,239)", "rgb(142,224,133)"),
+            "👀": ("rgb(254,255,240)", "rgb(255,242,88)"),
+        }
+        for emoji, (background, border) in expected_callouts.items():
+            self.assertEqual((seen[emoji].get("background-color"), seen[emoji].get("border-color")), (background, border))
+        self.assertEqual([c.get("width") for c in generated.findall("table/colgroup/col")], ["150", "235", "200", "150", "85"])
+        self.assertTrue(all(th.get("vertical-align") == "top" and th.find("p") is not None for th in generated.findall("table/thead/tr/th")))
+        self.assertTrue(all(td.get("vertical-align") == "middle" and td.find("p") is not None for td in generated.findall("table/tbody/tr/td")))
+        details = next(h for h in generated.findall("h2") if h.text == "名单详情（逐家展开）")
+        self.assertEqual(details.get("folded"), "true")
+        appendix = next(h for h in generated.findall("h2") if h.text == "附录")
+        self.assertEqual(appendix.get("folded"), "true")
+        for heading in generated.findall("h3"):
+            self.assertEqual(heading.get("folded"), "true")
+        self.assertIsNotNone(seen["👀"].find("ul"))
+        self.assertEqual(len(seen["📊"].findall("p/b")), 5)
+        # 余总 12-09：以前接触过的企业又出险「不要列在附录里边，要放在这里面，把它提到前面去」
+        prior_index = {
+            "projects": [
+                {
+                    "name": "[朗基]成都龙泉-达悦331亩",
+                    "city": "成都",
+                    "region": "龙泉驿",
+                    "folder_label": "[朗基]龙泉",
+                    "folder_url": "https://example.invalid/f",
+                    "sheet": "新基表",
+                    "row": 1,
+                }
+            ]
+        }
+        with_prior = wl.finalize_report(wl.build_report(fixture_records(), AS_OF, project_index=prior_index))
+        self.assertTrue(with_prior.prior_projects)
+        prior_root = wl.ET.fromstring("<root>" + with_prior.xml + "</root>")
+        prior_headings = [h.text for h in prior_root.findall("h2")]
+        self.assertEqual(prior_headings[0], "🔁 存量接洽主体再度出险（优先复盘）")
+        self.assertLess(prior_headings.index("🔁 存量接洽主体再度出险（优先复盘）"), prior_headings.index("本周结论"))
+        # 2026-12-10 用户定版：这一节只留一个书面标题＋逐家条目，说明框整块删掉
+        self.assertNotIn("生气曲线", with_prior.xml)
+        self.assertEqual([c.get("emoji") for c in prior_root.findall("callout")], ["📌", "📊", "👀"])
         self.assertIn("（11-24 企查查复核确认现存状态）", generated.find("p").text)
         self.assertIn("<b>朗基系</b>（成员2家）", report.xml)
         self.assertIn(">朗基恒兴</a>", report.xml)
-        self.assertIn("1. 朗基系", report.xml)
+        # 2026-12-07 起集团行与单条行按同一总分混排，首位由分数决定而不是「集团优先」。
+        self.assertEqual(report.candidates[0]["key"], "成都空港一心湖建设有限公司")
+        self.assertIn("1. 成都空港一心湖建设有限公司", report.xml)
         self.assertIn("（空港系成员）", report.xml)
-        self.assertIn('<h3 folded="true">附录H 人工快照复核</h3>', report.xml)
+        self.assertIn('<h3 folded="true">附录H 手工抄录的数据（谈之前核对）</h3>', report.xml)
 
     def test_list_changes_names_new_and_dropped_but_not_resident(self):
         report = wl.finalize_report(
@@ -248,7 +328,8 @@ class WeeklyLocalTests(unittest.TestCase):
         self.assertIn("优先关注", second.xml)
         self.assertIn("名单变动", second.xml)
 
-    def test_stale_evidence_compressed_when_consecutive_and_unchanged(self):
+    def test_repeated_rows_still_write_full_evidence(self):
+        """2026-12-09 用户定版：违约证据列每期都写全，不许出现「证据同上期」。"""
         first = wl.build_report(fixture_records(), AS_OF)
         langji = next(c for c in first.candidates if c["key"] == "朗基系")
         evidence = langji["evidence_short"]
@@ -260,9 +341,12 @@ class WeeklyLocalTests(unittest.TestCase):
         )
         langji2 = next(c for c in second.candidates if c["key"] == "朗基系")
         self.assertEqual(int(langji2["streak"]), 2)
-        self.assertEqual(langji2["evidence_short"], wl.STALE_EVIDENCE_NOTE)
-        self.assertEqual(second.stale_rows, 1)
-        self.assertIn("证据同上期", wl.render_xml(second))
+        self.assertEqual(langji2["evidence_short"], evidence)
+        self.assertEqual(second.stale_rows, 0)
+        xml = wl.render_xml(second)
+        self.assertNotIn("证据同上期", xml)
+        self.assertNotIn("同上期", xml)
+        self.assertIn(evidence, xml)
 
     def test_changed_evidence_is_not_compressed(self):
         first = wl.build_report(fixture_records(), AS_OF)
@@ -406,6 +490,26 @@ class WeeklyLocalTests(unittest.TestCase):
         self.assertTrue((self.state / "ledger" / "signal-w5-2026-11-26.json").exists())
         self.assertTrue((self.state / "list_history.json").exists())
 
+    def test_adhoc_inside_schedule_window_flags_pending_second_send(self):
+        """adhoc 落在周四 16:00±容差内要回报 schedule_pending：计划任务随后还会再发一份。
+
+        2026-12-10 教训：15:50 手动出稿、16:00 计划任务又自己跑一次，结果两份文档、两条私聊。
+        """
+        inside = AS_OF
+        self.assertTrue(wl._inside_schedule_window(inside))
+        fake = FakeLark(fixture_records())
+        result = wl.execute_weekly(self.cfg, inside, mode="adhoc", process_runner=fake)
+        self.assertTrue(result["schedule_pending"])
+        self.assertIn("计划任务", result["schedule_note"])
+
+        outside = wl.parse_as_of("2026-11-26T19:30:00+08:00")
+        self.assertFalse(wl._inside_schedule_window(outside))
+        other = wl.Config(state_dir=self.tmp / "state_outside")
+        fake2 = FakeLark(fixture_records())
+        result2 = wl.execute_weekly(other, outside, mode="adhoc", process_runner=fake2)
+        self.assertFalse(result2["schedule_pending"])
+        self.assertNotIn("schedule_note", result2)
+
     def test_adhoc_repeat_always_produces_a_new_report(self):
         """同一时刻连点「立即运行」也必须各出一次稿：账本与私聊幂等键都不同。"""
         adhoc_at = wl.parse_as_of("2026-11-26T14:51:00+08:00")
@@ -423,6 +527,58 @@ class WeeklyLocalTests(unittest.TestCase):
         ledgers = sorted(p.name for p in (self.state / "ledger").glob("*.json"))
         self.assertEqual(len(ledgers), 2, ledgers)
         self.assertNotIn("signal-w5-2026-11-26.json", ledgers)
+        self.assertFalse((self.state / "list_history.json").exists())
+
+    def test_preview_run_does_not_advance_the_sent_baseline(self):
+        """「立即运行」= 预览：照常建文档、发私聊，但不推进 last_sent.json。
+
+        2026-12-09 用户口径：只有每周四 16:00 那一版自动周报才换 3 行新面孔。
+        旧行为是「只要发出去就当基线」，于是点一次预览就把预览稿变成下期基线，
+        再点又换 3 行——连点两次等于连推两个轮换周期，用户在跟的企业被顶掉。
+        """
+        scheduled_at = wl.parse_as_of("2026-11-26T16:00:00+08:00")
+        wl.execute_weekly(self.cfg, scheduled_at, process_runner=FakeLark(fixture_records()))
+        baseline_path = self.state / "last_sent.json"
+        scheduled_ledger_path = self.state / "ledger" / "signal-w5-2026-11-26.json"
+        scheduled_ledger = json.loads(scheduled_ledger_path.read_text(encoding="utf-8"))
+        self.assertTrue(scheduled_ledger["baseline_updated"])
+        self.assertFalse(scheduled_ledger["preview"])
+        before = baseline_path.read_bytes()
+
+        adhoc_at = wl.parse_as_of("2026-11-27T10:15:00+08:00")
+        self.assertEqual(wl.resolve_trigger(adhoc_at), "adhoc")
+        fake = FakeLark(fixture_records())
+        result = wl.execute_weekly(self.cfg, adhoc_at, process_runner=fake)
+        self.assertEqual(result["result"], "weekly_report_sent")
+        # 基线一个字节都不许动
+        self.assertEqual(baseline_path.read_bytes(), before)
+        preview_ledger_path = next(
+            p for p in (self.state / "ledger").glob("*.json") if "--adhoc-" in p.name
+        )
+        preview_ledger = json.loads(preview_ledger_path.read_text(encoding="utf-8"))
+        self.assertTrue(preview_ledger["preview"])
+        self.assertFalse(preview_ledger["baseline_updated"])
+        self.assertEqual(preview_ledger["status"], "dm_sent")
+        # 预览稿的名单与周四那版一致（没有因为「又发了一次」就换人）
+        self.assertEqual(preview_ledger["list_keys"], scheduled_ledger["list_keys"])
+        # 私聊要能一眼看出这是预览，不是本周正式稿
+        dm = next(c for c in fake.calls if c[3] == "im")
+        self.assertTrue(dm[dm.index("--text") + 1].startswith(wl.PREVIEW_PREFIX))
+
+    def test_repeated_previews_never_rotate_the_list(self):
+        """连点两次预览，两次名单必须完全一致——这是用户提的核心症状。"""
+        adhoc_at = wl.parse_as_of("2026-11-26T14:51:00+08:00")
+        fake = FakeLark(fixture_records())
+        wl.execute_weekly(self.cfg, adhoc_at, process_runner=fake)
+        first_at = wl.parse_as_of("2026-11-26T14:58:00+08:00")
+        wl.execute_weekly(self.cfg, first_at, process_runner=fake)
+        ledgers = [
+            json.loads(p.read_text(encoding="utf-8"))
+            for p in sorted((self.state / "ledger").glob("*.json"))
+        ]
+        self.assertEqual(len(ledgers), 2, ledgers)
+        self.assertEqual(ledgers[0]["list_keys"], ledgers[1]["list_keys"])
+        self.assertFalse((self.state / "last_sent.json").exists())
         self.assertFalse((self.state / "list_history.json").exists())
 
     def test_trigger_can_be_forced_but_defaults_by_clock(self):
@@ -542,6 +698,1069 @@ class WeeklyLocalTests(unittest.TestCase):
         self.assertIn("债务人", records[0])
         self.assertIn("查核日期", records[0])
         self.assertIn("窗口状态", records[0])
+
+
+def _baseline_from(report, records):
+    """模拟 _write_last_sent 落盘的内容，作为下期对比基线。"""
+    return {
+        "week": report.week,
+        "issue_date": report.issue_date,
+        "run_id": report.run_id,
+        "document_url": "https://example.invalid/docx/baseline",
+        "list_keys": list(report.list_keys),
+        "evidence_map": {
+            c["key"]: str(c.get("evidence_short") or c.get("evidence") or "") for c in report.candidates
+        },
+        "news_items": dict(report.news_items),
+        "digests": report.digests or wl.digest_map(records, AS_OF),
+    }
+
+
+def _retag(records, name, tags):
+    out = copy.deepcopy(records)
+    for record in out:
+        if wl.rec_name(record) == name:
+            record["司法标签"] = tags
+    return out
+
+
+class ChangeModelTests(unittest.TestCase):
+    """2026-12-03 新版生成逻辑：变化优先、基线取上一次发出的稿、无变化出短稿。"""
+
+    def test_last_sent_baseline_prevents_phantom_list_change(self):
+        first = wl.build_report(fixture_records(), AS_OF)
+        baseline = _baseline_from(first, fixture_records())
+        second = wl.finalize_report(
+            wl.build_report(fixture_records(), AS_OF, last_sent=baseline)
+        )
+        self.assertTrue(second.delta["baseline"])
+        self.assertEqual(second.delta["entered"], [])
+        self.assertEqual(second.delta["left"], [])
+        self.assertIn("与上期一致", second.xml)
+        self.assertNotIn("新进 ", second.xml)
+
+    def test_short_mode_when_nothing_changed(self):
+        first = wl.build_report(fixture_records(), AS_OF)
+        baseline = _baseline_from(first, fixture_records())
+        second = wl.finalize_report(
+            wl.build_report(fixture_records(), AS_OF, last_sent=baseline)
+        )
+        self.assertTrue(second.short_mode)
+        self.assertIn("本期无新信号", second.xml)
+        self.assertIn("不再重复展开", second.xml)
+        self.assertIn(baseline["document_url"], second.xml)
+        self.assertNotIn('<h3 folded="true">1. ', second.xml)
+        self.assertIn("本期无新信号", second.summary)
+
+    def test_new_signal_is_detected_and_named(self):
+        records = _retag(fixture_records(), "成都甲一资产管理有限公司", "执x2；终x0；失x1；限x0")
+        first = wl.build_report(fixture_records(), AS_OF)
+        baseline = _baseline_from(first, fixture_records())
+        report = wl.finalize_report(wl.build_report(records, AS_OF, last_sent=baseline))
+        names = [item["name"] for item in report.delta["new_signals"]]
+        self.assertIn("成都甲一资产管理有限公司", names)
+        self.assertIn("本期新信号", report.xml)
+        self.assertFalse(report.short_mode)
+
+    def test_score_decay_alone_is_not_a_change(self):
+        """综合分每周统一降 0.1 属自然衰减，不能因此判定「有变化」。"""
+        records = fixture_records()
+        later = wl.parse_as_of("2026-12-03T16:00:00+08:00")
+        self.assertNotIn("score", wl.record_digest(records[0], AS_OF))
+        baseline = {
+            "list_keys": [],
+            "evidence_map": {},
+            "news_items": {},
+            "digests": wl.digest_map(records, AS_OF),
+        }
+        model = wl.build_change_model(records, later, baseline)
+        self.assertEqual(model["new_signals"], [])
+        self.assertEqual(model["changed"], [])
+
+    def test_freshness_bonus_and_stale_penalty(self):
+        base = {"fresh": {"甲"}, "changed_names": {"乙"}}
+        record_a = {"债务人": "甲"}
+        record_b = {"债务人": "乙"}
+        record_c = {"债务人": "丙"}
+        self.assertAlmostEqual(wl._row_bonus([record_a], 1, True, base), wl.FRESH_SIGNAL_BONUS)
+        self.assertAlmostEqual(wl._row_bonus([record_b], 1, True, base), wl.EVIDENCE_CHANGED_BONUS)
+        # 2026-12-07 起总分尺度是 0–100，罚分随之放大到 −3/−5（等效强度不变）。
+        self.assertAlmostEqual(wl._row_bonus([record_c], 3, True, base), -wl.STALE_PENALTIES[1][1])
+        self.assertAlmostEqual(wl._row_bonus([record_c], 5, True, base), -wl.STALE_PENALTIES[0][1])
+        self.assertEqual(wl._row_bonus([record_c], 3, True, base), -3.0)
+        self.assertEqual(wl._row_bonus([record_c], 5, True, base), -5.0)
+        # 证据变了就不再罚，避免把真变化当成老面孔压下去
+        self.assertAlmostEqual(wl._row_bonus([record_c], 5, False, base), 0.0)
+
+    def test_new_signals_go_to_appendix_not_into_the_list(self):
+        """2026-12-03 用户定版：新信号不挤名单，一律进附录I 单列。"""
+        first = wl.build_report(fixture_records(), AS_OF)
+        baseline = _baseline_from(first, fixture_records())
+        target = "成都甲一资产管理有限公司"
+        records = _retag(fixture_records(), target, "执x2；终x1；失x1；限x1")
+        report = wl.finalize_report(wl.build_report(records, AS_OF, last_sent=baseline))
+        names = [row["name"] for row in report.new_signal_rows]
+        self.assertIn(target, names)
+        self.assertIn("附录I 本期新信号", report.xml)
+        self.assertIn(target, report.xml)
+        self.assertIn("未进名单", report.xml)
+        # 名单行数不因新信号增加
+        self.assertEqual(len(report.candidates), len(first.candidates))
+
+    def test_repeated_rows_keep_real_evidence_in_baseline(self):
+        """每期都写全证据；基线存的也是同一份真文本，不存在占位符污染。"""
+        first = wl.build_report(fixture_records(), AS_OF)
+        baseline = _baseline_from(first, fixture_records())
+        second = wl.build_report(fixture_records(), AS_OF, last_sent=baseline)
+        self.assertEqual(second.stale_rows, 0)
+        self.assertNotIn(wl.STALE_EVIDENCE_NOTE, second.evidence_map.values())
+        langji = next(c for c in second.candidates if c["key"] == "朗基系")
+        self.assertNotEqual(langji["evidence_short"], wl.STALE_EVIDENCE_NOTE)
+        self.assertEqual(second.evidence_map["朗基系"], baseline["evidence_map"]["朗基系"])
+
+    def test_window_stats_show_delta_and_agree(self):
+        records = fixture_records()
+        first = wl.build_report(records, AS_OF)
+        baseline = _baseline_from(first, records)
+        baseline["window_stats"] = {"total": len(records), "win": first.stats["win"]}
+        same = wl.finalize_report(wl.build_report(records, AS_OF, last_sent=baseline))
+        self.assertEqual(same.delta["window_delta"], {})
+        self.assertIn("与上期一致", same.xml)
+        moved = copy.deepcopy(records)
+        for record in moved:
+            if "可触达" in wl.text(record.get("窗口状态")):
+                record["窗口状态"] = "已关闭"
+                break
+        changed = wl.finalize_report(wl.build_report(moved, AS_OF, last_sent=baseline))
+        self.assertEqual(changed.delta["window_delta"].get("已关闭"), 1)
+        self.assertEqual(changed.delta["window_delta"].get("可触达"), -1)
+        self.assertIn("（+1）", changed.xml)
+        # 数据面变化也要出现在结论第一条，不能只在统计行里
+        self.assertIn("本期变化", changed.xml)
+        self.assertIn("已关闭 +1", changed.xml)
+
+    def test_weekly_history_overwrites_earlier_draft(self):
+        """同周重发时历史按最后一次发送覆盖，草稿不得成为当周口径。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            cfg = wl.Config(state_dir=Path(tmp))
+            wl._commit_week_histories(cfg, 5, {"list_keys": ["草稿行"], "evidence_map": {"草稿行": "证据A"}, "news_items": {"k": "v1"}})
+            wl._commit_week_histories(cfg, 5, {"list_keys": ["定稿行"], "evidence_map": {"定稿行": "证据B"}, "news_items": {"k": "v2"}})
+            self.assertEqual(wl._read_only_history(cfg, wl.LIST_HISTORY_FILE)["5"], ["定稿行"])
+            self.assertEqual(wl._read_only_history(cfg, wl.EVIDENCE_HISTORY_FILE)["5"], {"定稿行": "证据B"})
+            self.assertEqual(wl._read_only_history(cfg, wl.NEWS_HISTORY_FILE)["5"], {"k": "v2"})
+
+
+class ListRotationTests(unittest.TestCase):
+    """2026-12-07 定版：名单 10 行 = 在跟行 + 每期至少 3 行新面孔，不允许一周一周复读。"""
+
+    def _legacy_records(self):
+        return wl.load_fixture(
+            [ROOT / "fixtures" / "legacy_full_p1.json", ROOT / "fixtures" / "legacy_full_p2.json"]
+        )
+
+    def _two_weeks(self):
+        records = self._legacy_records()
+        as_of = wl.parse_as_of("2026-12-10T16:00:00+08:00")
+        first = wl.finalize_report(wl.build_report(records, as_of))
+        baseline = _baseline_from(first, records)
+        second = wl.finalize_report(wl.build_report(records, as_of, last_sent=baseline))
+        return records, first, baseline, second
+
+    def test_list_is_ten_rows(self):
+        records = self._legacy_records()
+        report = wl.finalize_report(wl.build_report(records, wl.parse_as_of("2026-12-10T16:00:00+08:00")))
+        self.assertEqual(wl.MAX_ROWS, 10)
+        self.assertEqual(len(report.candidates), 10)
+
+    def test_each_week_swaps_in_three_new_faces(self):
+        _, first, baseline, second = self._two_weeks()
+        fresh = [c["key"] for c in second.candidates if c.get("new_face")]
+        self.assertEqual(len(fresh), wl.NEW_FACE_SLOTS)
+        # 新面孔必须是近 2 期没上过榜的，不能拿上期在榜的行充数
+        self.assertFalse(set(fresh) & set(baseline["list_keys"]))
+        # 名单确实换了人：至少 3 行进、3 行出
+        self.assertEqual(len(set(second.list_keys) - set(baseline["list_keys"])), wl.NEW_FACE_SLOTS)
+        self.assertEqual(len(set(baseline["list_keys"]) - set(second.list_keys)), wl.NEW_FACE_SLOTS)
+
+    def test_repeated_weeks_do_not_bounce_the_same_faces(self):
+        """连续多期必须持续换新人，不能退化成「同一批人进进出出」。
+
+        冷却期设成 2 期、且「谁算新面孔」与「谁算在跟行」共用一个集合时，真实故障是
+        名单在 3 套之间无限闭环（W+1 与 W+4 完全相同、W+2 与 W+5 完全相同），表面上
+        每期都在换人，读者看到的却是同一批面孔来回横跳。
+
+        这里连跑 8 期，要求：
+        ① 前 4 期名单互不相同——2 周期或 3 周期的闭环会在这里暴露；
+        ② 每期换进的新面孔里，至少有几个是从没露过面的；
+        ③ 累计上榜企业数明显超过「10 行固定阵容」。
+
+        注：测试用的是 380 条固定快照，过完零司法门槛只剩 19 个可选单元，
+        扣掉 10 行在榜后只有 9 个候补，所以轮换周期大约 4 期就会回到起点——
+        「8 期全不重复」在这个池子规模下物理上做不到，真实池子（55 个单元）才有那空间。
+        """
+        records = self._legacy_records()
+        as_of = wl.parse_as_of("2026-12-10T16:00:00+08:00")
+        first = wl.finalize_report(wl.build_report(records, as_of))
+        last_sent = _baseline_from(first, records)
+        history = {str(wl.week_no(as_of)): list(first.list_keys)}
+        seen_lists: list[tuple[str, ...]] = [tuple(first.list_keys)]
+        fresh_counts: list[int] = []
+        for weeks in range(1, 8):
+            later = as_of + wl.timedelta(days=7 * weeks)
+            report = wl.finalize_report(
+                wl.build_report(records, later, history=history, last_sent=last_sent)
+            )
+            history[str(wl.week_no(later))] = list(report.list_keys)
+            last_sent = _baseline_from(report, records)
+            seen_lists.append(tuple(report.list_keys))
+            fresh_counts.append(len([c for c in report.candidates if c.get("new_face")]))
+        # ① 前 4 期互不相同：闭环周期再短也会被抓到
+        self.assertEqual(len(set(seen_lists[:4])), 4)
+        # ② 换血确实持续发生，不是只在头一期换过就冻住
+        self.assertGreaterEqual(sum(1 for n in fresh_counts if n > 0), 3)
+        # ③ 累计露脸的企业远多于固定阵容
+        ever_listed = {name for item in seen_lists for name in item}
+        self.assertGreaterEqual(len(ever_listed), 16)
+
+    def test_new_face_rows_are_tagged_and_named_in_conclusions(self):
+        _, _, _, second = self._two_weeks()
+        fresh = [c["key"] for c in second.candidates if c.get("new_face")]
+        for name in fresh:
+            self.assertIn(name + wl.NEW_FACE_TAG, second.xml)
+        self.assertIn("本期新面孔", second.xml)
+        self.assertIn("行在跟", second.xml)
+        # 结论里点名换进来的是谁，且移出的也在名单变动里报出来
+        for name in fresh:
+            self.assertIn(name, second.xml)
+        self.assertIn("移出 ", second.xml)
+
+    def test_rotation_only_week_still_runs_short_draft(self):
+        """只换人、没有新信号时仍出短稿：点名新面孔，其余在跟行不复读。"""
+        _, _, _, second = self._two_weeks()
+        self.assertTrue(second.short_mode)
+        self.assertIn("本期无新信号", second.xml)
+        self.assertIn("新面孔规则换进 3 行", second.xml)
+        self.assertIn("不再重复展开", second.xml)
+        self.assertIn("新面孔", second.summary)
+
+    def test_listed_rows_are_not_new_faces_next_week(self):
+        records = self._legacy_records()
+        as_of = wl.parse_as_of("2026-12-10T16:00:00+08:00")
+        first = wl.finalize_report(wl.build_report(records, as_of))
+        baseline = _baseline_from(first, records)
+        history = {"7": list(first.list_keys)}
+        second = wl.finalize_report(
+            wl.build_report(records, as_of + wl.timedelta(days=7), history, last_sent=baseline)
+        )
+        fresh = [c["key"] for c in second.candidates if c.get("new_face")]
+        self.assertFalse(set(fresh) & set(first.list_keys))
+
+    def test_group_rows_are_capped(self):
+        """集团行至多 GROUP_ROW_CAP 行，其余补公司行——超出的集团行让位，不挤掉公司主体。"""
+        records = self._legacy_records()
+        as_of = wl.parse_as_of("2026-12-10T16:00:00+08:00")
+        original = wl.GROUP_ROW_CAP
+        try:
+            for cap in (3, 2, 1):
+                wl.GROUP_ROW_CAP = cap
+                report = wl.finalize_report(wl.build_report(records, as_of))
+                groups = [c for c in report.candidates if c["kind"] == "group"]
+                self.assertLessEqual(len(groups), cap)
+                self.assertEqual(len(report.candidates), wl.MAX_ROWS)
+        finally:
+            wl.GROUP_ROW_CAP = original
+
+    def test_group_cap_is_a_ceiling_not_a_floor(self):
+        """集团不足时由公司行补满，不许为了凑数把无信号的集团拉进来。"""
+        records = self._legacy_records()
+        as_of = wl.parse_as_of("2026-12-10T16:00:00+08:00")
+        original = wl.GROUP_ROW_CAP
+        try:
+            wl.GROUP_ROW_CAP = 1
+            report = wl.finalize_report(wl.build_report(records, as_of))
+            groups = [c for c in report.candidates if c["kind"] == "group"]
+            self.assertEqual(len(groups), 1)
+            self.assertEqual(len([c for c in report.candidates if c["kind"] == "single"]), wl.MAX_ROWS - 1)
+        finally:
+            wl.GROUP_ROW_CAP = original
+
+
+class ScoreFormulaTests(unittest.TestCase):
+    """2026-12-07 定版公式：总分 = 100×(新鲜度×.30 + 资产×.35 + 司法×.35)。"""
+
+    @staticmethod
+    def _record(**kwargs):
+        record = {
+            "债务人": "测试企业",
+            "信号明细": "A10(/60d)",
+            "信号日期": "2026-11-13",
+            "窗口状态": "可触达",
+        }
+        record.update(kwargs)
+        return record
+
+    def test_value_tier_actually_affects_score(self):
+        """旧口径里 T1 与 T5 分数完全一样，价值档只是同分标记；现在必须拉得开。"""
+        top = self._record(价值档="T1(≥10亿)x2.0", **{"预估价值(亿)": 500})
+        bottom = self._record(价值档="T5(<0.3亿)x0.5", **{"预估价值(亿)": 0.2})
+        self.assertGreater(wl.asset_component(top), wl.asset_component(bottom))
+        self.assertGreater(
+            wl.total_score(top, AS_OF) - wl.total_score(bottom, AS_OF), 10.0
+        )
+
+    def test_pending_tier_sits_between_t5_and_t4(self):
+        """未查核≠无资产：待评要高于 T5、低于 T4。"""
+        pending = self._record(财产线索数=40, **{"预估价值(亿)": 30})
+        t5 = self._record(价值档="T5(<0.3亿)x0.5", **{"预估价值(亿)": 30})
+        t4 = self._record(价值档="T4(0.3~1亿)x1.0", **{"预估价值(亿)": 30})
+        self.assertGreater(wl.asset_component(pending), wl.asset_component(t5))
+        self.assertLess(wl.asset_component(pending), wl.asset_component(t4))
+
+    def test_no_asset_clue_gets_zero_not_pending_value(self):
+        blank = self._record()
+        self.assertEqual(wl.asset_component(blank), 0.0)
+
+    def test_judicial_component_is_soft_saturated(self):
+        """软饱和：单调递增、永不封顶到 1，且头部能分出高低。"""
+        small = wl.judicial_component(50.0)
+        heavy = wl.judicial_component(500.0)
+        heavier = wl.judicial_component(2000.0)
+        self.assertLess(small, heavy)
+        self.assertLess(heavy, heavier)
+        self.assertGreater(heavier, 0.9)
+        self.assertLess(heavier, 1.0)
+
+    def test_judicial_points_weights_dishonest_heaviest(self):
+        dishonest = wl.judicial_points(self._record(司法标签="失x1"))
+        limited = wl.judicial_points(self._record(司法标签="限x1"))
+        self.assertGreater(dishonest, limited)
+
+    def test_ranking_is_not_a_tie_any_more(self):
+        """同一批信号日期下，靠资产与司法仍能排出截然不同的分数。"""
+        records = [
+            self._record(**{"债务人": f"企业{i}", "价值档": f"T{1 + i % 5}(x)x1.0",
+                            "预估价值(亿)": float(10 * (i + 1)),
+                            "司法标签": f"执x{i * 3}终x{i * 2}失x{i % 4}限x{i * 5}"})
+            for i in range(20)
+        ]
+        scores = {wl.total_score(record, AS_OF) for record in records}
+        self.assertGreater(len(scores), 10)
+
+    def test_group_aggregates_judicial_by_sum(self):
+        """集团司法取全组求和：成员多、人均轻，整体压力也要高于单家重灾户。"""
+        single = self._record(**{"债务人": "甲", "司法标签": "执x20"})
+        members = [
+            self._record(**{"债务人": f"成员{i}", "司法标签": "执x5"}) for i in range(6)
+        ]
+        _, _, judicial_one = wl.group_components([single], AS_OF)
+        _, _, judicial_group = wl.group_components(members, AS_OF)
+        self.assertGreater(judicial_group, judicial_one)
+
+    def test_group_freshness_and_asset_take_max(self):
+        weak = self._record(**{"债务人": "弱", "预估价值(亿)": 5,
+                              "司法标签": "", "价值档": "T5(x)x0.5"})
+        strong = self._record(**{"债务人": "强", "预估价值(亿)": 900,
+                                "司法标签": "", "价值档": "T1(x)x2.0"})
+        signal, asset, _ = wl.group_components([weak, strong], AS_OF)
+        self.assertEqual(signal, wl.signal_component(strong, AS_OF))
+        self.assertEqual(asset, wl.asset_component(strong))
+
+
+class ZeroJudicialGateTests(unittest.TestCase):
+    """2026-12-07 定版：零司法信号的候选不进名单，转「名单外重点观察」。
+
+    关键边界：**缺字段不是 0**。只写了「现存无执行中案件」这类定性话术、
+    没有四项计数的记录，不能当零司法信号处理，否则会误伤没查过的企业。
+    """
+
+    def _record(self, name, **kwargs):
+        record = {
+            "债务人": name,
+            "信号明细": "A10(/60d)",
+            "信号日期": "2026-11-13",
+            "窗口状态": "可触达",
+            "信号源": "上海票据交易所",
+            "财产线索数": 800,
+            "预估价值(亿)": 300,
+            "价值档": "T1(≥10亿)x2.0",
+        }
+        record.update(kwargs)
+        return record
+
+    def test_all_zero_numbers_counts_as_zero_judicial(self):
+        rec = self._record("零司法有限公司", 司法标签="执x0；终x0；失x0；限x0")
+        self.assertTrue(wl.has_judicial_numbers(rec))
+        self.assertTrue(wl.is_known_zero_judicial(rec))
+
+    def test_missing_counts_is_not_treated_as_zero(self):
+        """缺字段不是 0：定性话术没有四项计数，不得判为零司法。"""
+        rec = self._record("待查有限公司", 司法标签="现存无执行中案件")
+        self.assertFalse(wl.has_judicial_numbers(rec))
+        self.assertFalse(wl.is_known_zero_judicial(rec))
+
+    def test_any_judicial_signal_passes_the_gate(self):
+        for tags in ("执x1；终x0；失x0；限x0", "执x0；终x0；失x1；限x0", "执x0；终x0；失x0；限x1"):
+            rec = self._record("有司法有限公司", 司法标签=tags)
+            self.assertFalse(wl.is_known_zero_judicial(rec), tags)
+
+    def test_gated_candidate_goes_to_observation_not_the_list(self):
+        gated = self._record("零司法有限公司", 司法标签="执x0；终x0；失x0；限x0")
+        kept = self._record("有司法有限公司", 司法标签="执x9；终x5；失x2；限x20")
+        report = wl.finalize_report(wl.build_report([gated, kept], AS_OF))
+        keys = [c["key"] for c in report.candidates]
+        self.assertNotIn("零司法有限公司", keys)
+        self.assertIn("有司法有限公司", keys)
+        zero_obs = [o for o in report.observations if o["kind"] == "zero_judicial"]
+        self.assertEqual([o["name"] for o in zero_obs], ["零司法有限公司"])
+        self.assertIn("四项全 0", zero_obs[0]["body"])
+
+    def test_gate_does_not_fire_when_judicial_column_is_absent(self):
+        """整列没填数字时不门槛，否则没查过的企业会被成批误杀。"""
+        unknown = self._record("待查有限公司", 司法标签="")
+        report = wl.finalize_report(wl.build_report([unknown], AS_OF))
+        self.assertIn("待查有限公司", [c["key"] for c in report.candidates])
+        self.assertFalse([o for o in report.observations if o["kind"] == "zero_judicial"])
+
+    def test_judicial_separator_variants_are_parsed(self):
+        """x / X / × 三种分隔符都要能解析：从企查查页面复制时三种都出现过。"""
+        for separator in ("x", "X", "×"):
+            record = self._record(
+                f"分隔符{separator}有限公司",
+                司法标签=f"执{separator}30；终{separator}2；失{separator}1；限{separator}5",
+            )
+            self.assertTrue(wl.has_judicial_numbers(record), separator)
+            self.assertGreater(wl.judicial_points(record), 0, separator)
+        # 没有分隔符的「执30」不认：正文散段里的历史口径不能被当成当期压力
+        bare = self._record("无分隔有限公司", 司法标签="四标签执30；终2")
+        self.assertFalse(wl.has_judicial_numbers(bare))
+
+    def test_unparsed_judicial_is_surfaced_not_silently_zeroed(self):
+        """格式写错不能静悄悄降分：必须进「已知局限」，让人看见。"""
+        broken = self._record("格式错有限公司", 司法标签="四标签执99；终99")
+        normal = self._record("正常有限公司", 司法标签="执x1；终x0")
+        report = wl.finalize_report(wl.build_report([broken, normal], AS_OF))
+        self.assertEqual(report.unparsed_judicial, ["格式错有限公司"])
+        self.assertIn("④ 司法标签有 1 家", report.xml)
+        self.assertIn("格式错有限公司", report.xml)
+        # 正常记录不该被误报
+        clean = wl.finalize_report(wl.build_report([normal], AS_OF))
+        self.assertEqual(clean.unparsed_judicial, [])
+        self.assertNotIn("④ 司法标签有", clean.xml)
+
+    def test_decay_uses_check_date_not_signal_date(self):
+        """2026-12-07 定版：衰减起点是查核日期，改信号日期不该动分数。
+
+        票交所月榜是月更，236 家的信号日期是同一个发布日，用它等于全库同折。
+        """
+        fresh = self._record("查核新鲜有限公司", 信号日期="2026-11-01", 查核日期="2026-12-05")
+        stale = self._record("查核陈旧有限公司", 信号日期="2026-12-05", 查核日期="2026-09-01")
+        self.assertGreater(
+            wl.signal_component(fresh, AS_OF),
+            wl.signal_component(stale, AS_OF),
+        )
+        # 只改信号日期：查核日期在，分数一分不动
+        moved = self._record("查核新鲜有限公司", 信号日期="2026-01-01", 查核日期="2026-12-05")
+        self.assertEqual(wl.total_score(fresh, AS_OF), wl.total_score(moved, AS_OF))
+
+    def test_decay_falls_back_to_signal_date_when_check_date_missing(self):
+        """没查核过的企业不能因此拿满分，退回信号日期继续衰减。"""
+        unverified = self._record("未查核有限公司", 信号日期="2026-10-01", 查核日期="")
+        older = self._record("未查核他例有限公司", 信号日期="2026-12-05", 查核日期="")
+        self.assertGreater(
+            wl.signal_component(older, AS_OF),
+            wl.signal_component(unverified, AS_OF),
+        )
+        self.assertIsNotNone(wl.decay_date(unverified, AS_OF))
+        self.assertIsNone(wl.decay_date(self._record("全空有限公司", 信号日期="", 查核日期=""), AS_OF))
+
+
+class BankruptcyGateTests(unittest.TestCase):
+    """2026-12-09 用户定版「纳入」：有破产申请的不按「可触达」列名。
+
+    背景：W7 名单里「重庆海博建设有限公司」跟进记录写着「破产申请8」，四标签
+    执15/终334/失93/限410，窗口却仍是「可触达」。破产一旦受理，交易对手变成
+    管理人，按普通债权上门谈就是白跑。关键边界：**「没查」不等于「为零」**——
+    早期记录根本没有破产字段，不能当成「无破产」处理，也不能因此被踢出名单。
+    """
+
+    def _record(self, name, **kwargs):
+        record = {
+            "债务人": name,
+            "信号明细": "A10(/60d)",
+            "信号日期": "2026-11-13",
+            "窗口状态": "可触达",
+            "信号源": "上海票据交易所",
+            "财产线索数": 800,
+            "预估价值(亿)": 300,
+            "价值档": "T1(≥10亿)x2.0",
+            "司法标签": "执x15；终x334；失x93；限x410",
+            "跟进记录": "",
+        }
+        record.update(kwargs)
+        return record
+
+    def test_count_parses_application_variants(self):
+        cases = {
+            "破产申请8": 8,
+            "破产申请 0": 0,
+            "破产审查案件2": 2,
+            "破产案件12": 12,
+            "破产申请：3": 3,
+        }
+        for text, expected in cases.items():
+            rec = self._record("破产计数有限公司", 跟进记录=f"12-08查核(DSH)：{text}；执x1；终x0；失x0；限x0")
+            self.assertEqual(wl.bankruptcy_count(rec), expected, text)
+
+    def test_missing_field_is_none_not_zero(self):
+        """早期记录没有这一项：返回 None，绝不返回 0。"""
+        rec = self._record("老记录有限公司", 跟进记录="11-24复核：执x1/终x0/失x0/限x0")
+        self.assertIsNone(wl.bankruptcy_count(rec))
+        self.assertFalse(wl.bankruptcy_open(rec))
+
+    def test_zero_application_does_not_block_the_list(self):
+        rec = self._record("查过无破产有限公司", 跟进记录="12-09查核(DSH)：破产申请0；执x15")
+        report = wl.finalize_report(wl.build_report([rec], AS_OF))
+        self.assertEqual(wl.bankruptcy_count(rec), 0)
+        self.assertIn("查过无破产有限公司", [c["key"] for c in report.candidates])
+        self.assertFalse([o for o in report.observations if o["kind"] == "bankruptcy"])
+
+    def test_application_keeps_company_out_of_list_and_states_the_number(self):
+        rec = self._record(
+            "重庆海博建设有限公司",
+            跟进记录="12-09查核(DSH)：四标签执15/终334/失93/限410；破产申请8",
+        )
+        report = wl.finalize_report(wl.build_report([rec], AS_OF))
+        self.assertNotIn("重庆海博建设有限公司", [c["key"] for c in report.candidates])
+        bids = [o for o in report.observations if o["kind"] == "bankruptcy"]
+        self.assertEqual([o["name"] for o in bids], ["重庆海博建设有限公司"])
+        body = bids[0]["body"]
+        self.assertIn("破产申请 8 起", body)
+        # 只报数不下结论：不能替读者断言「已进入破产程序」
+        self.assertNotIn("已进入破产程序", body)
+        self.assertIn("受理", body)
+        self.assertIn("管理人", body)
+
+    def test_observation_shows_in_document_footer(self):
+        rec = self._record("重庆海博建设有限公司", 跟进记录="12-09查核(DSH)：破产申请8")
+        report = wl.finalize_report(wl.build_report([rec], AS_OF))
+        self.assertIn("破产申请 8 起", report.xml)
+        self.assertIn("名单外重点观察", report.xml)
+
+    def test_group_member_bankruptcy_is_named_on_group_row(self):
+        """集团只出一行，成员页不单列；成员破产必须挂到集团行动作上，不能被聚合吞掉。"""
+        parent = self._record(
+            "某集团母公司有限公司",
+            集团归属="朗基系(成员)",
+            跟进记录="12-09查核(DSH)：破产申请5",
+        )
+        healthy = self._record(
+            "某集团成员有限公司",
+            集团归属="朗基系(成员)",
+            跟进记录="12-09查核(DSH)：破产申请0",
+        )
+        report = wl.finalize_report(wl.build_report([parent, healthy], AS_OF))
+        group = next(c for c in report.candidates if c["kind"] == "group")
+        self.assertIn("某集团母公司有限公司", group["action"])
+        self.assertIn("破产申请", group["action"])
+        self.assertIn("管理人", group["action"])
+
+
+class DebtColumnTests(unittest.TestCase):
+    """负债列必须读结构化「司法标签」，不能靠跟进记录散文里碰运气。
+
+    2026-12-07 用户提问「为什么周报里那么多待复核的都上榜了，没查到数据分数
+    不该高吧」——查下来不是数据缺失，而是这一列渲染错了：旧实现只读最后一段
+    跟进记录、且只认「执29/终144」斜杠写法，于是
+      ① 写成「执x29；终x144」的解析失败；
+      ② 最后一段只写资产复核结论的压根没有四标签；
+    两类都落到「标签待复核」，读者以为这几家没查过。
+    """
+
+    def _record(self, name, **kwargs):
+        record = {
+            "债务人": name,
+            "信号明细": "A10(/60d)",
+            "信号日期": "2026-11-13",
+            "查核日期": "2026-11-19",
+            "窗口状态": "可触达",
+            "信号源": "上海票据交易所",
+            "财产线索数": 999,
+            "预估价值(亿)": 12,
+            "价值档": "T1(≥10亿)x2.0",
+        }
+        record.update(kwargs)
+        return record
+
+    def test_debt_reads_structured_tags_with_x_separator(self):
+        """「执x29；终x144」这种带 x 的写法也必须解析（华姿原样）。"""
+        rec = self._record(
+            "华姿建设集团有限公司",
+            司法标签="执x29；终x144；失x29；限x218",
+            跟进记录="202610批11-19查核(本地CC)：四标签执x29；终x144；失x29；限x218；线索999条/预估12亿",
+        )
+        self.assertEqual(wl.judicial_debt_text(rec), "现存：被执行29/终本144/失信29/限高218")
+
+    def test_debt_ignores_last_paragraph_that_lacks_labels(self):
+        """最后一段只写了资产复核结论，也不能把负债列变成「标签待复核」（富力原样）。"""
+        rec = self._record(
+            "广州富力地产（重庆）有限公司",
+            司法标签="执x14；终x68；失x26；限x142",
+            跟进记录="11-24查核(本地CC)：四标签执14/终68/失26/限142"
+            "｜11-24复核(服务器CC)：预估值≥1000亿为企查查免费页面口径（疑关联方资产混入）",
+        )
+        self.assertEqual(wl.judicial_debt_text(rec), "现存：被执行14/终本68/失信26/限高142")
+
+    def test_debt_says_none_running_when_all_four_are_zero(self):
+        rec = self._record("清零有限公司", 司法标签="执x0；终x0；失x0；限x0")
+        self.assertEqual(wl.judicial_debt_text(rec), "现存无执行中案件")
+
+    def test_debt_falls_back_to_prose_when_field_missing(self):
+        """结构化字段缺失时，才去散文里找，且要扫全部段落而不是最后一段。"""
+        rec = self._record(
+            "老记录有限公司",
+            司法标签="现存无执行中案件",
+            跟进记录="11-12复核(本地CC)：执3/终9/失1/限7/破0"
+            "｜11-20复核(本地CC)：线索归属待深挖",
+        )
+        self.assertEqual(wl.judicial_debt_text(rec), "现存：被执行3/终本9/失信1/限高7")
+
+    def test_debt_flags_pending_review_only_when_truly_no_numbers(self):
+        rec = self._record("真没查有限公司", 司法标签="", 跟进记录="11-17入库：待第一批标签补全")
+        self.assertEqual(wl.judicial_debt_text(rec), "标签待复核")
+
+
+class PriorProjectTests(unittest.TestCase):
+    """附录J：名单里的公司 → 台账旧项目/飞书文件夹。
+
+    2026-12-08 用户要求：写周报时如果发现这家公司以前接触过、云盘里有旧卷，
+    就在附录记一笔并挂文件夹链接，别当新客户重新摸底。匹配只做离线字符串比对
+    （索引 state/project_index.json 由 project_index.py 抓），所以这里全用内存索引。
+    """
+
+    INDEX = {
+        "projects": [
+            {
+                "name": "[朗基]成都龙泉-达悦331亩",
+                "city": "成都",
+                "region": "龙泉驿",
+                "folder_label": "[朗基]成都龙泉-331亩（樊羽）",
+                "folder_url": "https://vzyjg03bu3.feishu.cn/drive/folder/LANGJI1",
+                "sheet": "24年前备查基础信息表",
+                "row": 12,
+            },
+            {
+                "name": "重庆沙坪坝-财信沙滨路43亩【业主盘活】",
+                "city": "重庆",
+                "region": "沙坪坝",
+                "folder_label": "",
+                "folder_url": "",
+                "sheet": "新基表",
+                "row": 88,
+            },
+            {
+                "name": "巴中市巴州区-巴中置信公司252.3亩[破产重整]",
+                "city": "巴中",
+                "region": "巴州区",
+                "folder_label": "巴中置信",
+                "folder_url": "https://vzyjg03bu3.feishu.cn/drive/folder/BAZHONG1",
+                "sheet": "新基表",
+                "row": 90,
+            },
+            {
+                "name": "[金科]宜宾三江新区-翠屏金科城[平安信托]",
+                "city": "宜宾",
+                "region": "翠屏",
+                "folder_label": "[金科]宜宾翠屏-金科城",
+                "folder_url": "https://vzyjg03bu3.feishu.cn/drive/folder/JINKE1",
+                "sheet": "新基表",
+                "row": 7,
+            },
+            {
+                # 2026-12-09 用户指出：仁寿万达不能被这条命中（彭州是彭州，仁寿是仁寿）
+                "name": "成都彭州-万达广场[中国银行]",
+                "city": "成都",
+                "region": "彭州",
+                "folder_label": "成都彭州-万达广场[中行不良]",
+                "folder_url": "https://vzyjg03bu3.feishu.cn/drive/folder/WANDA_PENGZHOU",
+                "sheet": "新基表",
+                "row": 210,
+            },
+        ],
+        "folders": [
+            {
+                "name": "成都武侯-科华路58号资产（吴妍）",
+                "path": "【1、项目信息】/0、【2025年前】/成都武侯-科华路58号资产（吴妍）",
+                "url": "https://vzyjg03bu3.feishu.cn/drive/folder/KEHUA1",
+                "depth": 2,
+            },
+            {
+                # 一个文件夹同时覆盖彭州和青白江两处万达广场，只有青白江那家能挂上
+                "name": "成都彭州+青白江万达广场[中行不良]",
+                "path": "【1、项目信息】/0、【2025年前】/成都彭州+青白江万达广场[中行不良]",
+                "url": "https://vzyjg03bu3.feishu.cn/drive/folder/WANDA_PZQBJ",
+                "depth": 2,
+            },
+        ],
+    }
+
+    def _match(self, name, **kwargs):
+        import prior_projects
+
+        return prior_projects.match_company(name, self.INDEX, **kwargs)
+
+    def test_two_char_brand_leading_company_name_hits(self):
+        """朗基地产集团 → [朗基]… 这种方括号品牌必须命中，且不算弱证据。"""
+        matched = self._match("成都朗基恒兴建设集团有限公司")
+        self.assertFalse(matched.is_empty())
+        self.assertFalse(matched.is_weak())
+        self.assertIn("LANGJI1", matched.folders()[0]["url"])
+
+    def test_brand_written_before_project_name_is_weak_evidence(self):
+        """财信龙水湖 ↔ 财信沙滨路：只靠品牌名前 2 字撞上，必须标「宜人工确认」。"""
+        matched = self._match("重庆财信龙水湖旅游文化发展有限公司")
+        self.assertFalse(matched.is_empty())
+        self.assertTrue(matched.is_weak())
+        self.assertTrue(any("财信沙滨路" in (hit.project or {}).get("name", "") for hit in matched.hits))
+
+    def test_admin_district_fragment_is_not_a_brand(self):
+        """巴中市巴城优选供应链不能被「市巴州区」这种地名碎片命中。"""
+        self.assertTrue(self._match("巴中市巴城优选供应链管理有限公司").is_empty())
+
+    def test_jingbaijiang_wanda_not_confused_with_rensou_wanda(self):
+        """仁寿万达广场置业 ≠ 彭州/青白江万达广场：两边地名对不上，一条都不该挂。"""
+        matched = self._match("仁寿万达广场置业有限公司")
+        self.assertTrue(matched.is_empty(), [h.as_dict() for h in matched.hits])
+
+    def test_qingbaijiang_wanda_only_gets_qingbaijiang_folder(self):
+        """青白江万达只能挂到同时含青白江的那个文件夹，不能顺手挂彭州那条。"""
+        matched = self._match("成都青白江万达广场置业有限公司")
+        urls = [node["url"] for node in matched.folders()]
+        self.assertTrue(all("PZQBJ" in url for url in urls), urls)
+        self.assertTrue(urls)
+        # 地名对得上，2 字品牌也算硬证据，不该再标「疑似同品牌」
+        self.assertFalse(matched.is_weak())
+
+    def test_same_brand_other_district_is_rejected_even_with_shared_city(self):
+        """成都彭州-万达广场 与 青白江万达 只共有「成都」这个市名，不能算同一个项目。"""
+        matched = self._match("成都青白江万达广场置业有限公司")
+        names = [(hit.project or {}).get("name", "") for hit in matched.hits]
+        self.assertNotIn("成都彭州-万达广场[中国银行]", names)
+
+    def test_folder_only_project_is_found_without_sheet_row(self):
+        """台账没登记、只有文件夹的旧项目也要能挂上链接。"""
+        matched = self._match("成都科华路资产管理有限公司")
+        labels = [node["label"] for node in matched.folders()]
+        self.assertTrue(any("科华路58号" in label for label in labels))
+
+    def test_unrelated_company_matches_nothing(self):
+        self.assertTrue(self._match("重庆港雅置业有限公司").is_empty())
+
+    def test_prior_contacts_render_links_in_body_and_appendix_j_is_gone(self):
+        """旧卷链接进正文那节；2026-12-10 用户要求「附录J可以去掉了」，附录不再重复。"""
+        records = fixture_records() + [
+            {
+                "债务人": "成都朗基恒兴建设集团有限公司",
+                "信号明细": "A10(/60d)",
+                "信号日期": "2026-11-13",
+                "查核日期": "2026-11-19",
+                "窗口状态": "可触达",
+                "信号源": "上海票据交易所",
+                "财产线索数": 999,
+                "预估价值(亿)": 93,
+                "价值档": "T1(≥10亿)x2.0",
+                "司法标签": "执x2；终x1；失x0；限x3",
+            }
+        ]
+        report = wl.finalize_report(wl.build_report(records, AS_OF, project_index=self.INDEX))
+        self.assertTrue(report.prior_projects)
+        self.assertIn("存量接洽主体再度出险", report.xml)
+        self.assertIn("LANGJI1", report.xml)
+        self.assertNotIn("附录J", report.xml)
+        self.assertNotIn("不得直接引用旧结论", report.xml)
+
+    def test_appendix_j_absent_without_index(self):
+        """没索引就整段不出现，绝不阻断出稿。"""
+        report = wl.finalize_report(wl.build_report(fixture_records(), AS_OF))
+        self.assertEqual(report.prior_projects, [])
+        self.assertNotIn("附录J", report.xml)
+        self.assertNotIn("存量接洽主体再度出险", report.xml)
+
+
+class OwnershipNoteTests(unittest.TestCase):
+    """2026-12-09 用户质问「线索规模与体量明显不符是什么意思、附录F 只是复述」。
+
+    原文案只有一句成因不明的结论，读者看不出不符在哪、差多少。现在要求：
+    页面口径与自有口径两个数都摆出来，且说清是「没有可执行记录」还是
+    「有记录但页面没给金额」——后者绝不能说成前者。
+    """
+
+    def _record(self, name, follow_text, clues=957, value=56, tags="执x0；终x0；失x0；限x0"):
+        return {
+            "债务人": name,
+            "信号明细": "A10(/60d)",
+            "信号日期": "2026-11-13",
+            "窗口状态": "可触达",
+            "财产线索数": clues,
+            "预估价值(亿)": value,
+            "价值档": "T1(≥10亿)x2.0",
+            "司法标签": tags,
+            "跟进记录": follow_text,
+        }
+
+    def test_zero_judicial_says_no_executable_record(self):
+        rec = self._record(
+            "内江鑫恩建设有限公司",
+            "11-26查核(DSH)：四标签执0/终0/失0/限0；线索957条/预估56亿；"
+            "股东：内江市市中区财政局(实际控制人/大股东)80.00%；内江汉安农村基础设施建设有限公司(国有企业)20.00%。",
+        )
+        detail = wl.ownership_detail(rec)
+        self.assertIn("页面 957 条线索、预估 56 亿", detail)
+        self.assertIn("一份可执行的记录都没有", detail)
+        self.assertIn("内江市市中区财政局", detail)
+        # 股东比例后缀必须剥掉，否则读起来像公司名的一部分
+        self.assertNotIn("80.00%", detail)
+        self.assertNotIn("20.00%", detail)
+
+    def test_judicial_counts_without_amount_is_not_called_empty(self):
+        """巴中那家：有 2 笔被执行但页面没给金额，不能说成「一份都没有」。"""
+        rec = self._record(
+            "巴中中企中誉科技发展有限公司",
+            "11-24查核(本地CC)：四标签执2/终0/失0/限0；线索32条/预估21亿。",
+            clues=32,
+            value=21,
+            tags="执x2；终x0；失x0；限x0",
+        )
+        detail = wl.ownership_detail(rec)
+        self.assertNotIn("一份可执行的记录都没有", detail)
+        self.assertIn("页面未给金额", detail)
+        self.assertIn("被执行2", detail)
+
+    def test_amount_gap_reports_order_of_magnitude(self):
+        rec = self._record(
+            "成都融创仁源房地产开发有限公司",
+            "11-26复核(本地CC)：被执行总金额965.83万(4条)/终本标的总额728.27万(24条)/"
+            "失信148.35万/限高1066.60万；注册资本5000万/员工18人；股东：融创西南房地产开发（集团）有限公司100%。",
+            clues=999,
+            value=787,
+            tags="执x5；终x24；失x2；限x64",
+        )
+        detail = wl.ownership_detail(rec)
+        self.assertIn("999+ 条线索", detail)
+        self.assertIn("差 3 个数量级", detail)
+        self.assertIn("注册资本 5000 万", detail)
+        self.assertIn("员工 18 人", detail)
+        self.assertIn("融创西南房地产开发", detail)
+        self.assertNotIn("100%", detail)
+
+    def test_short_puts_both_sides_side_by_side(self):
+        rec = self._record("测试有限公司", "", clues=957, value=56)
+        short = wl.ownership_short(rec)
+        self.assertIn("957 条线索", short)
+        self.assertIn("预估 56 亿", short)
+        self.assertIn("被执行0/终本0/失信0/限高0", short)
+
+    def test_flagged_observation_carries_numbers_not_just_verdict(self):
+        """观察行正文必须带两侧数字，不能只剩下「对不上」三个字。"""
+        rec = self._record("测试有限公司", "⚠疑似关联方资产混入")
+        reason = wl.flag_reasons(rec)
+        self.assertIn("957 条线索", reason)
+        self.assertIn("被执行0", reason)
+
+
+class RealestatePrefetchTests(unittest.TestCase):
+    """出周报前用企查查 MCP 官方接口复核名单十家的取数闸门（2026-12-14 用户定版）。"""
+
+    def setUp(self):
+        import realestate_prefetch as rp
+
+        self.rp = rp
+        self.test_root = (ROOT / "tests" / ".tmp").resolve()
+        self.tmp = (self.test_root / self._testMethodName).resolve()
+        if self.tmp.exists():
+            if self.test_root not in self.tmp.parents:
+                raise RuntimeError("unsafe test cleanup target")
+            shutil.rmtree(self.tmp)
+        self.state = (self.tmp / "state").resolve()
+        self.state.mkdir(parents=True)
+        self.cfg = wl.Config(state_dir=self.state)
+
+    def tearDown(self):
+        if self.tmp.exists():
+            if self.test_root not in self.tmp.parents:
+                raise RuntimeError("unsafe test cleanup target")
+            shutil.rmtree(self.tmp)
+
+    def _write_facts(self, companies, aliases=None):
+        payload = {"version": 1, "companies": companies}
+        if aliases is not None:
+            payload["aliases"] = aliases
+        (self.state / "realestate_facts.json").write_text(
+            json.dumps(payload, ensure_ascii=False), encoding="utf-8"
+        )
+
+    def test_roster_flags_every_candidate_until_penetration_is_known(self):
+        """十家里没核定穿透的一律点名要查，核定过的（有 faction/controller）不再要。"""
+        report = wl.finalize_report(wl.build_report(fixture_records(), AS_OF))
+        rows = self.rp.roster(report, {}, {})
+        self.assertEqual(len(rows), len(report.candidates))
+        self.assertTrue(all(row["need"] for row in rows))
+        first = report.candidates[0]
+        facts = {first["qcc_name"]: {"controller": "张三", "faction": "某集团系"}}
+        rows = self.rp.roster(report, facts, {})
+        hit = next(row for row in rows if row["qcc_name"] == first["qcc_name"])
+        self.assertFalse(hit["need"])
+        self.assertTrue(hit["covered"])
+
+    def test_merge_overwrites_fetched_fields_and_keeps_human_notes(self):
+        self._write_facts(
+            {"成都朗基恒兴建设集团有限公司": {"faction": "朗基系", "caution": "人工写的提醒", "as_of": "2026-11-19"}},
+            aliases={"朗基系": "朗基地产集团有限公司"},
+        )
+        batch = {
+            "as_of": "2026-12-03",
+            "companies": {
+                "成都朗基恒兴建设集团有限公司": {
+                    "faction": "朗基系（更新）",
+                    "controller": "李某（总持股比例 47.6955%，表决权比例 51.0011%）",
+                    "projects": [
+                        {
+                            "发布/签订日期": "2019-06-24",
+                            "土地位置": "成都青白江区青江中路以南",
+                            "土地用途": "零售商业用地",
+                            "面积(平方米)": 52813.83,
+                            "成交价格(万元)": 13625.9681,
+                        }
+                    ],
+                }
+            },
+        }
+        result = self.rp.merge_batch(batch, self.state)
+        self.assertEqual([item["name"] for item in result["updated"]], ["成都朗基恒兴建设集团有限公司"])
+        data = json.loads((self.state / "realestate_facts.json").read_text(encoding="utf-8"))
+        entry = data["companies"]["成都朗基恒兴建设集团有限公司"]
+        self.assertEqual(entry["faction"], "朗基系（更新）")
+        self.assertIn("47.6955%", entry["controller"])
+        # 批次没给的说明字段保留人工原值，不被空值冲掉
+        self.assertEqual(entry["caution"], "人工写的提醒")
+        self.assertEqual(entry["as_of"], "2026-12-03")
+        self.assertEqual(
+            entry["projects"],
+            ["2019-06-24｜成都青白江区青江中路以南｜零售商业用地｜面积 52813.83 ㎡｜成交 13625.9681 万元"],
+        )
+        self.assertIn("企查查", entry["source"])
+        # 别名表不许在合并时丢掉
+        self.assertEqual(data["aliases"], {"朗基系": "朗基地产集团有限公司"})
+
+    def test_merge_refuses_to_guess_and_dry_run_writes_nothing(self):
+        """只给了一句说明、没有任何系属/股东/实控人/项目的跳过；dry-run 不落盘。"""
+        batch = {"as_of": "2026-12-03", "companies": {"某置业有限公司": {"caution": "还没查到"}}}
+        result = self.rp.merge_batch(batch, self.state, dry_run=True)
+        self.assertTrue(result["ok"])
+        self.assertEqual([item["name"] for item in result["skipped"]], ["某置业有限公司"])
+        self.assertFalse((self.state / "realestate_facts.json").exists())
+
+    def test_only_what_was_found_is_written_and_nothing_else(self):
+        """查到股东就只出股权行、不硬凑开发项目；一项没查到的企业正文里不出现。"""
+        rs = wl.finalize_report(wl.build_report(fixture_records(), AS_OF))
+        target, blank = rs.candidates[0], rs.candidates[1]
+        facts = {
+            target["qcc_name"]: {"holder": "某某控股 100%", "as_of": "2026-12-03"},
+            blank["qcc_name"]: {"caution": "只写了句提醒，没有任何数据"},
+        }
+        wl_core = self.rp.facts_store
+        wl_core.attach(rs, facts, {})
+        self.assertEqual([item["qcc_name"] for item in rs.realestate], [target["qcc_name"]])
+        lines = wl._equity_lines(rs, target)
+        self.assertEqual(len(lines), 1)
+        self.assertIn("<b>股权</b>", lines[0])
+        self.assertIn("某某控股 100%", lines[0])
+        self.assertEqual(wl._equity_lines(rs, blank), [])
+
+    def test_prefetch_flag_pauses_then_resume_sends_without_duplicating(self):
+        """带开关只冻结名单取数；不带开关续跑，名单不变、照常出稿。"""
+        fake = FakeLark(fixture_records())
+        result = wl.execute_weekly(self.cfg, AS_OF, process_runner=fake, prefetch_realestate=True)
+        self.assertEqual(result["result"], "realestate_prefetch_required")
+        self.assertEqual([c[3] for c in fake.calls if c[3] in ("docs", "im")], [])
+        ledger = json.loads((self.state / "ledger" / "signal-w5-2026-11-26.json").read_text(encoding="utf-8"))
+        self.assertEqual(ledger["status"], "fetched")
+        prefetch = json.loads(Path(result["prefetch_file"]).read_text(encoding="utf-8"))
+        self.assertEqual(len(prefetch["rows"]), result["candidate_count"])
+        self.assertEqual(prefetch["need"], [row["name"] for row in prefetch["rows"]])
+        self.assertEqual(prefetch["snapshot_filename"], ledger["snapshot_filename"])
+
+        resume = FakeLark(fixture_records())
+        done = wl.execute_weekly(self.cfg, AS_OF, process_runner=resume)
+        self.assertEqual(done["result"], "weekly_report_sent")
+        self.assertEqual([c[3] for c in resume.calls], ["docs", "im"])
+        self.assertEqual(done["run_id"], result["run_id"])
+
+
+class PiaojiaoMonthlyTests(unittest.TestCase):
+    """2026-12-17 用户定版：票交所月榜连着两期的写「票交所逾期连续两期在榜」，不要只写单月。"""
+
+    def _rec(self, **kw):
+        base = {
+            "信号源": "SRC票交所",
+            "案号": "票交所202610-91511902MAEPBM4B05",
+            "信号日期": "2026-11-13T00:00:00.000+08:00",
+            "债务人": "测试置业有限公司",
+            "历史备注": "",
+            "跟进记录": "",
+            "司法标签": "执x1；终x1；失x0；限x1",
+        }
+        base.update(kw)
+        return base
+
+    def test_consecutive_two_periods(self):
+        rec = self._rec(
+            历史备注="202610月榜入库(11-17)：本月在榜，上期(202609)未在池。\n"
+            "12-16：202611月榜连续在榜（信号刷新见202611批，本条分数不动）"
+        )
+        self.assertEqual(wl.short_signal_text(rec), "票交所逾期连续两期在榜")
+        candidate = wl._single_candidate(rec, AS_OF)
+        self.assertEqual(candidate["evidence_short"], "票交所逾期连续两期在榜")
+        self.assertTrue(
+            candidate["evidence"].startswith("上海票据交易所逾期月榜连续两期在榜（2026 年 10 月、11 月）")
+        )
+
+    def test_consecutive_three_periods_counts_all(self):
+        rec = self._rec(
+            案号="票交所202609-91510106MA65LWBK8A",
+            历史备注="｜11-17：202610月榜连续在榜（信号刷新见202610批，本条分数不动）"
+            "｜12-16：202611月榜连续在榜（信号刷新见202611批，本条分数不动）",
+        )
+        self.assertEqual(wl.short_signal_text(rec), "票交所逾期连续三期在榜")
+        self.assertTrue(
+            wl._single_candidate(rec, AS_OF)["evidence"].startswith(
+                "上海票据交易所逾期月榜连续三期在榜（2026 年 9 月、10 月、11 月）"
+            )
+        )
+
+    def test_single_period_uses_list_month(self):
+        rec = self._rec(
+            案号="票交所202611-91510100MACMWD0335",
+            历史备注="202611月榜入库(12-16)：本月在榜，上期(202610)未在池。",
+        )
+        self.assertEqual(wl.short_signal_text(rec), "票交所逾期在榜（2026 年 11 月期）")
+        self.assertTrue(
+            wl._single_candidate(rec, AS_OF)["evidence"].startswith(
+                "上海票据交易所逾期月榜在榜（2026 年 11 月期）"
+            )
+        )
+
+    def test_prior_list_not_in_pool_and_renamed_still_counted(self):
+        prior = self._rec(
+            案号="票交所202611-91511322MAC0CF3D06",
+            历史备注="202611月榜入库(12-16)：本月在榜，上期(202610)月榜在榜但未入库。",
+        )
+        renamed = self._rec(
+            案号="票交所202611-91510922MA635P7E56",
+            历史备注="202611月榜入库(12-16)：本月在榜，202610 曾以「射洪市筑垒建设有限责任公司」入库、"
+            "12-07 移出，本期名单已更新为现名。",
+        )
+        self.assertEqual(wl.short_signal_text(prior), "票交所逾期连续两期在榜")
+        self.assertEqual(wl.short_signal_text(renamed), "票交所逾期连续两期在榜")
 
 
 if __name__ == "__main__":

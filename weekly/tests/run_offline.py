@@ -100,7 +100,7 @@ def main() -> int:
     # 生产 state 在真实运行后会合法存在：只要求离线 dry-run 不改动它。
     if _fingerprint(prod_state) != state_fingerprint_before:
         raise RuntimeError("离线 dry-run 改动了生产 state")
-    if dry_outputs["legacy"]["record_count"] != 380 or dry_outputs["legacy"]["candidate_count"] != 7:
+    if dry_outputs["legacy"]["record_count"] != 380 or dry_outputs["legacy"]["candidate_count"] != 10:
         raise RuntimeError("380 条快照 dry-run 汇总不符合预期")
     if dry_outputs["synthetic"]["state_writes"] is not False:
         raise RuntimeError("dry-run state_writes 标记异常")

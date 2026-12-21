@@ -27,22 +27,44 @@ function item(n, name) {
   return {idx:n, rid:'recOFFLINE'+n, name:name || ('离线企业'+n+'有限公司')};
 }
 
-async function runBatch(input, handler) {
+const ZERO_PACING = {
+  minDelayMs: 0, maxDelayMs: 0, microBatchSize: 0, microBatchPauseMs: 0,
+  retries: 0, backoffMs: [0]
+};
+
+function makeClock() {
+  const waits = [];
+  return {
+    waits,
+    setTimeout(fn, ms) { waits.push(ms); if (typeof fn === 'function') fn(); return 0; }
+  };
+}
+
+async function runBatch(input, handler, options) {
+  const opts = options || {};
   const calls = [];
+  const clock = makeClock();
+  const window = {__batch3: input, __batch3Pacing: opts.pacing || ZERO_PACING};
+  if (opts.pacing === null) delete window.__batch3Pacing;  // null = 用脚本内置默认值
   const context = {
-    window: {__batch3:input},
-    sessionStorage: {setItem(k,v){ this[k]=v; }},
+    window,
+    sessionStorage: {
+      store: Object.assign({}, opts.sessionStorage || {}),
+      setItem(k,v){ this.store[k]=v; this[k]=v; },
+      getItem(k){ return Object.prototype.hasOwnProperty.call(this.store,k) ? this.store[k] : null; }
+    },
+    setTimeout: clock.setTimeout,
     fetch: async (url) => {
       calls.push(url);
-      const result = await handler(url);
-      if (result && result.ok === false) return {ok:false, status:result.status || 403, text:async()=>''};
+      const result = await handler(url, calls.length);
+      if (result && result.ok === false) return {ok:false, status:result.status || 403, text:async()=>result.body || ''};
       return {ok:true, status:200, text:async()=>result};
     }
   };
   vm.createContext(context);
   vm.runInContext(batchSource, context);
   const returned = await context.main();
-  return {window:context.window, returned, calls};
+  return {window: context.window, returned, calls, waits: clock.waits};
 }
 
 test('single non-exact candidate never falls through to firm fetch', async () => {
@@ -97,7 +119,11 @@ test('unique exact full-name + keyNo binds and missing counts stay null', async 
 
 test('21 rows fail before any fetch', async () => {
   let calls = 0;
-  const context = {window:{__batch3:Array.from({length:21},(_,i)=>item(i+1))}, fetch:async()=>{calls++;}};
+  const context = {
+    window: {__batch3: Array.from({length:21},(_,i)=>item(i+1)), __batch3Pacing: ZERO_PACING},
+    setTimeout: makeClock().setTimeout,
+    fetch: async()=>{calls++;}
+  };
   vm.createContext(context);
   vm.runInContext(batchSource, context);
   await assert.rejects(() => context.main(), /hard batch limit is 20/);
@@ -135,9 +161,12 @@ test('firm-page name drift is rename review, not blind data binding', async () =
 });
 
 test('banner handles 9999+亿 and unrendered is null', async () => {
+  // 2026-12-14: qcc_banner.js 自 12-10 起会读 window.__INITIAL_STATE__，
+  // 这个用例原先只给了 document/location，缺 window 直接 ReferenceError。
   const context = {
     document:{body:{innerText:'财产线索 999+ 预估价值 9999+ 亿'}},
-    location:{pathname:'/firm/key.html'}
+    location:{pathname:'/firm/key.html'},
+    window:{}
   };
   vm.createContext(context);
   vm.runInContext(bannerSource, context);
@@ -146,4 +175,108 @@ test('banner handles 9999+亿 and unrendered is null', async () => {
   assert.equal(banner.val, '9999+亿');
   context.document.body.innerText = '页面尚未渲染';
   assert.equal(await context.main(), null);
+});
+
+// ---- 2026-12-09 限频根治：节流 / 退避 / 412 立即停 / 微批间隔 ------------
+
+test('default pacing is rate-limit safe (1.2~2.5s per request, 3min per 5 firms)', async () => {
+  const run = await runBatch([item(1)], async () => searchState([]), {pacing: null});
+  assert.equal(run.returned.pacing.minDelayMs, 1200);
+  assert.equal(run.returned.pacing.maxDelayMs, 2500);
+  assert.equal(run.returned.pacing.microBatchSize, 5);
+  assert.equal(run.returned.pacing.microBatchPauseMs, 180000);
+  assert.equal(run.returned.pacing.backoffMs.join(','), '30000,60000,120000');
+  // 默认配置下每请求都真的等待过，绝不再出现 53 秒打 40 次的连发。
+  assert.equal(run.waits.length, 1);
+  assert.ok(run.waits[0] >= 1200 && run.waits[0] <= 2500);
+});
+
+test('425 backs off and retries instead of killing the batch', async () => {
+  const pacing = Object.assign({}, ZERO_PACING, {retries: 3, backoffMs: [30000, 60000, 120000]});
+  const run = await runBatch([item(1)], async (url, n) => {
+    if (n === 1) return {ok: false, status: 425};
+    return searchState([]);
+  }, {pacing});
+  assert.equal(run.returned.done, true);
+  assert.equal(run.window.__batch3Results[0].review_reason, 'no_result');
+  assert.equal(run.calls.length, 2);
+  assert.equal(run.returned.stats.retries, 1);
+  assert.equal(run.returned.stats.throttled, 1);
+  assert.ok(run.waits.includes(30000));
+});
+
+test('425 exhaustion stops the batch and never hammers', async () => {
+  const pacing = Object.assign({}, ZERO_PACING, {retries: 2, backoffMs: [30000, 60000]});
+  const run = await runBatch([item(1), item(2)], async () => ({ok: false, status: 425}), {pacing});
+  assert.equal(run.returned.done, false);
+  assert.match(run.returned.fatal, /rate limited http 425/);
+  assert.equal(run.calls.length, 3);           // 1 次原始 + 2 次重试，之后停
+  assert.equal(run.window.__batch3Results.length, 1);
+});
+
+test('412 account-level risk control stops immediately without a single retry', async () => {
+  const pacing = Object.assign({}, ZERO_PACING, {retries: 3, backoffMs: [30000, 60000, 120000]});
+  const run = await runBatch([item(1), item(2)], async () => ({ok: false, status: 412}), {pacing});
+  assert.equal(run.returned.done, false);
+  assert.match(run.returned.fatal, /412/);
+  assert.match(run.returned.fatal, /kind=unknown/);
+  assert.equal(run.calls.length, 1);
+  assert.equal(run.returned.stats.retries, 0);
+});
+
+// ---- 2026-12-14 412 分型：频控型可人工验证后续跑，账号型才停整天 ----
+
+test('412 frequency challenge is classified as frequency, not an account ban', async () => {
+  const pacing = Object.assign({}, ZERO_PACING, {retries: 3, backoffMs: [30000, 60000, 120000]});
+  const run = await runBatch([item(1), item(2)], async () => ({
+    ok: false, status: 412,
+    body: '<html><title>用户验证</title><body>您的操作过于频繁，验证后再操作</body></html>'
+  }), {pacing});
+  assert.equal(run.returned.done, false);
+  assert.match(run.returned.fatal, /412 kind=frequency/);
+  assert.match(run.returned.fatal, /human-verify the captcha/);
+  assert.doesNotMatch(run.returned.fatal, /kind=account/);
+  assert.equal(run.calls.length, 1);            // 仍然一次都不重试
+  assert.equal(run.returned.stats.retries, 0);
+});
+
+test('412 account abnormal is classified as account and says stop the whole day', async () => {
+  const pacing = Object.assign({}, ZERO_PACING, {retries: 3, backoffMs: [30000, 60000, 120000]});
+  const run = await runBatch([item(1)], async () => ({
+    ok: false, status: 412,
+    body: '<html><title>企查查</title><body>账号使用异常，已限制该账号继续访问</body></html>'
+  }), {pacing});
+  assert.equal(run.returned.done, false);
+  assert.match(run.returned.fatal, /412 kind=account/);
+  assert.match(run.returned.fatal, /stop the whole day/);
+  assert.equal(run.calls.length, 1);
+  assert.equal(run.returned.stats.retries, 0);
+});
+
+test('412 with an empty body stays unknown and refuses to guess', async () => {
+  const pacing = Object.assign({}, ZERO_PACING, {retries: 3});
+  const run = await runBatch([item(1)], async () => ({ok: false, status: 412, body: ''}), {pacing});
+  assert.match(run.returned.fatal, /412 kind=unknown/);
+  assert.equal(run.calls.length, 1);
+});
+
+test('micro-batch pause is inserted every N firms', async () => {
+  const pacing = Object.assign({}, ZERO_PACING, {microBatchSize: 3, microBatchPauseMs: 1000});
+  const input = Array.from({length: 9}, (_, i) => item(i + 1));
+  const run = await runBatch(input, async () => searchState([]), {pacing});
+  assert.equal(run.window.__batch3Results.length, 9);
+  assert.equal(run.returned.stats.requests, 9);
+  const pauses = run.waits.filter(ms => ms === 1000);
+  assert.equal(pauses.length, 2);              // 第 3、6 家之后各歇一次
+});
+
+test('a recent 425 in this session pre-pauses instead of resuming at full speed', async () => {
+  const pacing = Object.assign({}, ZERO_PACING, {microBatchPauseMs: 180000, backoffMs: [30000]});
+  const recent = JSON.stringify({status: 425, at: Date.now(), url: 'https://www.qcc.com/web/search'});
+  const run = await runBatch([item(1)], async () => searchState([]), {
+    pacing,
+    sessionStorage: {__batch3Rate: recent}
+  });
+  assert.equal(run.calls.length, 1);
+  assert.ok(run.waits.includes(180000), 'expected a 3-minute pre-pause before touching QCC again');
 });

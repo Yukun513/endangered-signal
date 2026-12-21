@@ -1,0 +1,17 @@
+{
+  "mcpServers": {
+    "chrome-devtools": {
+      "transport": "stdio",
+      "command": "npx",
+      "args": [
+        "-y",
+        "chrome-devtools-mcp@1.14.0",
+        "--backgroundNewPages",
+        "--no-usage-statistics",
+        "--workspace=D:\\qcc-work",
+        "--workspace=C:\\Users\\ljadmin\\.agents\\skills\\signal-pool-ops"
+      ],
+      "name": "chrome-devtools（企查查查数浏览器）"
+    }
+  }
+}
