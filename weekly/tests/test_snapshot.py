@@ -1,0 +1,214 @@
+# -*- coding: utf-8 -*-
+"""04 分数快照的离线测试。
+
+不连网：全部用固定行数据，验证分数、排名、摘要、字段自检与批次幂等的判定逻辑。
+"""
+from __future__ import annotations
+
+import datetime as dt
+import json
+import os
+import shutil
+import sys
+import tempfile
+import unittest
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from snapshot import core, run  # noqa: E402
+
+
+AS_OF = core.parse_as_of("2026-12-21")
+
+
+def row(name, *, clues=100, val=10.0, jud="执x2；终x0；失x0；限x0",
+        src="票交所·当期在榜", detail="A10(未披露(月榜202611))x0.5^5d/60d=9.4", window="可触达",
+        signal="2026-12-01T00:00:00.000+08:00"):
+    return {
+        "债务人": name,
+        "_rid": f"rec{abs(hash(name)) % 10**8:08d}",
+        "财产线索数": clues,
+        "预估价值(亿)": val,
+        "司法标签": jud,
+        "信号源": src,
+        "信号明细": detail,
+        "窗口状态": [window] if window else None,
+        "信号日期": signal,
+    }
+
+
+class SnapshotCoreTests(unittest.TestCase):
+    def test_parse_as_of_uses_midnight(self):
+        got = core.parse_as_of("2026-12-21")
+        self.assertEqual((got.hour, got.minute), (0, 0))
+        # 取 00:00 才能让「当天查核」等于 0 天
+        self.assertEqual(got.date(), dt.date(2026, 12, 21))
+
+    def test_days_in_pool_reads_signal_date(self):
+        self.assertEqual(core.days_in_pool(row("甲"), AS_OF), 20)
+        self.assertIsNone(core.days_in_pool({"信号日期": None}, AS_OF))
+
+    def test_percentile_interpolates(self):
+        vals = [10.0, 20.0, 30.0, 40.0]
+        self.assertEqual(core.percentile(vals, 0.0), 10.0)
+        self.assertEqual(core.percentile(vals, 1.0), 40.0)
+        self.assertEqual(core.percentile(vals, 0.5), 25.0)
+        self.assertIsNone(core.percentile([], 0.5))
+
+    def test_missing_opportunity_becomes_zero_and_is_flagged(self):
+        """无线索无估值：机会分记 0，但必须在明细里标明，不能静默。"""
+        item = core.score_one(row("乙", clues=None, val=None), AS_OF)
+        self.assertEqual(item["opp"], 0.0)
+        self.assertTrue(item["opp_missing"])
+        self.assertIn("无资产线索", item["detail"])
+
+    def test_has_value_is_not_flagged(self):
+        item = core.score_one(row("丙"), AS_OF)
+        self.assertFalse(item["opp_missing"])
+        self.assertGreater(item["opp"], 0)
+
+    def test_rank_is_deterministic_on_ties(self):
+        """同分时按企业名稳定排序，保证两次跑结果一致。"""
+        rows = [row("乙"), row("甲"), row("丙")]
+        scored_a = core.rank_all([core.score_one(r, AS_OF) for r in rows])
+        scored_b = core.rank_all([core.score_one(r, AS_OF) for r in reversed(rows)])
+        self.assertEqual([x["name"] for x in scored_a], [x["name"] for x in scored_b])
+
+    def test_rank_orders_by_total_desc(self):
+        high = core.score_one(row("高", clues=900, val=900.0, jud="执x50；终x20；失x10；限x30"), AS_OF)
+        low = core.score_one(row("低", clues=1, val=0.01, jud="执x0；终x0；失x0；限x0"), AS_OF)
+        ranked = core.rank_all([low, high])
+        self.assertEqual(ranked[0]["name"], "高")
+        self.assertEqual(ranked[0]["rank"], 1)
+
+    def test_summarize_counts_zero_opportunity(self):
+        items = [
+            core.score_one(row("甲"), AS_OF),
+            core.score_one(row("乙", clues=None, val=None), AS_OF),
+        ]
+        stat = core.summarize(items)
+        self.assertEqual(stat["count"], 2)
+        self.assertEqual(stat["zero"], 1)
+        self.assertIsNotNone(stat["median"])
+
+    def test_detail_records_carry_batch_and_flags(self):
+        items = core.rank_all([core.score_one(row("甲"), AS_OF)])
+        recs = core.build_detail_records(
+            items, batch="20261221", as_of=AS_OF,
+            lineup_names={"甲"}, watch_names={"甲"},
+        )
+        self.assertEqual(len(recs), 1)
+        rec = recs[0]
+        self.assertEqual(rec["记录类型"], "明细")
+        self.assertEqual(rec["快照批次"], "20261221")
+        self.assertTrue(rec["是否进周报名单"])
+        self.assertTrue(rec["是否在观察区"])
+
+    def test_summary_record_has_distribution_fields(self):
+        items = core.rank_all([core.score_one(row("甲"), AS_OF)])
+        rec = core.build_summary_record(items, batch="20261221", as_of=AS_OF)
+        self.assertEqual(rec["记录类型"], "摘要")
+        self.assertEqual(rec["在池总数"], 1)
+        for key in ("分数均值", "分数中位数", "P25", "P75"):
+            self.assertIn(key, rec)
+
+    def test_gap_record_only_when_missing(self):
+        clean = core.rank_all([core.score_one(row("甲"), AS_OF)])
+        self.assertIsNone(core.build_gap_record(clean, batch="b", as_of=AS_OF))
+        gapped = core.rank_all([core.score_one(row("乙", clues=None, val=None), AS_OF)])
+        rec = core.build_gap_record(gapped, batch="b", as_of=AS_OF)
+        self.assertIsNotNone(rec)
+        self.assertEqual(rec["记录类型"], "缺口")
+        self.assertIn("机会分缺", rec["备注"])
+
+    def test_validate_rejects_non_whitelisted_field(self):
+        with self.assertRaises(ValueError):
+            core.validate_records([{"记录类型": "明细", "企业名": "x", "乱写": 1}])
+
+    def test_validate_rejects_bad_type(self):
+        with self.assertRaises(ValueError):
+            core.validate_records([{"记录类型": "明细", "企业名": "x", "风险分": "高"}])
+
+    def test_validate_rejects_unknown_record_type(self):
+        with self.assertRaises(ValueError):
+            core.validate_records([{"记录类型": "汇总", "企业名": "x"}])
+
+    def test_validate_requires_name_for_detail(self):
+        with self.assertRaises(ValueError):
+            core.validate_records([{"记录类型": "明细", "风险分": 1.0}])
+
+    def test_validate_accepts_well_formed(self):
+        core.validate_records([
+            {"记录类型": "明细", "企业名": "甲", "风险分": 12.5, "机会分": 0.0,
+             "是否进周报名单": True, "快照批次": "20261221"},
+            {"记录类型": "摘要", "在池总数": 386, "零分家数": 9},
+        ])
+
+    def test_batch_id_is_yyyymmdd(self):
+        self.assertEqual(core.snapshot_batch_id(AS_OF), "20261221")
+
+    def test_column_rows_maps_by_field_name(self):
+        """列式返回必须按字段名还原，不能按位置。"""
+        env = {
+            "data": {
+                "data": [["甲", 12.5], ["乙", 8.0]],
+                "fields": ["企业名", "风险分"],
+                "record_id_list": ["rec1", "rec2"],
+            }
+        }
+        rows = core.column_rows(env)
+        self.assertEqual(rows[0]["企业名"], "甲")
+        self.assertEqual(rows[1]["风险分"], 8.0)
+        self.assertEqual(rows[0]["_rid"], "rec1")
+
+
+class LineupTests(unittest.TestCase):
+    """上榜名单必须从周报账本真实读取，读不到就留空，不猜。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+
+    def _write(self, name, payload):
+        ledger = os.path.join(self.tmp, "ledger")
+        os.makedirs(ledger, exist_ok=True)
+        with open(os.path.join(ledger, name), "w", encoding="utf-8") as fh:
+            json.dump(payload, fh, ensure_ascii=False)
+
+    def test_picks_latest_issue(self):
+        self._write("w1.json", {"issue_date": "2026-12-10", "list_keys": ["甲"]})
+        self._write("w2.json", {"issue_date": "2026-12-17", "list_keys": ["乙", "丙"]})
+        names, issue = run.latest_lineup(self.tmp)
+        self.assertEqual(issue, "2026-12-17")
+        self.assertEqual(names, {"乙", "丙"})
+
+    def test_missing_ledger_returns_empty(self):
+        names, issue = run.latest_lineup(self.tmp)
+        self.assertEqual(names, set())
+        self.assertIsNone(issue)
+
+    def test_broken_json_is_skipped(self):
+        ledger = os.path.join(self.tmp, "ledger")
+        os.makedirs(ledger, exist_ok=True)
+        with open(os.path.join(ledger, "bad.json"), "w", encoding="utf-8") as fh:
+            fh.write("{不是json")
+        self._write("ok.json", {"issue_date": "2026-12-17", "list_keys": ["甲"]})
+        names, issue = run.latest_lineup(self.tmp)
+        self.assertEqual(issue, "2026-12-17")
+        self.assertEqual(names, {"甲"})
+
+    def test_lineup_marks_detail_rows(self):
+        items = core.rank_all([
+            core.score_one(row("甲"), AS_OF),
+            core.score_one(row("乙"), AS_OF),
+        ])
+        recs = core.build_detail_records(
+            items, batch="b", as_of=AS_OF, lineup_names={"甲"}
+        )
+        marked = {r["企业名"]: r["是否进周报名单"] for r in recs}
+        self.assertTrue(marked["甲"])
+        self.assertFalse(marked["乙"])
+
+
+if __name__ == "__main__":
+    unittest.main(verbosity=2)
