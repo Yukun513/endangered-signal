@@ -895,6 +895,44 @@ def archive_reason(status: Any) -> Optional[str]:
     return None
 
 
+def out_of_pool_rids(payload: dict[str, Any]) -> list[str]:
+    """本批写回内容里，存续状态为注销/吊销的 rid 列表（只读，不碰网络）。
+
+    2026-12-21 修复：历史 9 个批次查出 17 家注销/吊销却全部漏归档，原因是
+    定时任务跑到 notify 就收尾，归档三步从未被调用。这里提供「本批是否该归档」
+    的确定性判据，供 notify 前设闸。
+    """
+    records = (payload or {}).get("update_records") or {}
+    if not isinstance(records, dict):
+        return []
+    return [rid for rid, fields in records.items() if archive_reason((fields or {}).get("存续状态"))]
+
+
+def archive_gate(plan: Optional[dict[str, Any]]) -> dict[str, Any]:
+    """判断本批归档是否已闭环。返回 {status, pending, message}。
+
+    status:
+      clean     该批没有注销/吊销，可直接收尾
+      pending   有应归档记录但归档还没做完，禁止收尾
+      done      有应归档记录且已全部处理（建成功或已跳过）
+    """
+    if not plan:
+        return {"status": "pending", "pending": 0, "message": "归档计划未生成"}
+    creates = plan.get("creates") or []
+    skipped = plan.get("skipped") or []
+    if not creates and not skipped:
+        return {"status": "clean", "pending": 0, "message": "本批无注销/吊销"}
+    if creates:
+        names = "、".join(c.get("name") or c.get("rid", "?") for c in creates[:5])
+        more = f" 等{len(creates)}家" if len(creates) > 5 else ""
+        return {
+            "status": "pending",
+            "pending": len(creates),
+            "message": f"本批有{len(creates)}家待归档出池：{names}{more}",
+        }
+    return {"status": "done", "pending": 0, "message": f"{len(skipped)}家已在03归档，无需重建"}
+
+
 def normalize_datetime(value: Any) -> Optional[str]:
     """01 的 datetime 是 ISO 串，03 写入用 'YYYY-MM-DD HH:MM:SS'。"""
     text = cell_text(value).strip()

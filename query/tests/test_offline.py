@@ -38,8 +38,10 @@ from spool.core import (  # noqa: E402
     SchemaError,
     VerificationError,
     append_followup,
+    archive_gate,
     archive_plan,
     archive_reason,
+    out_of_pool_rids,
     build_archive_fields,
     build_create_payload,
     build_delete_payload,
@@ -854,6 +856,57 @@ class ArchiveTests(OfflineCase):
         with self.assertRaises(StateError):
             archive_purge_command(self.tmp, "purge-early", live=True, runner=fake)
         self.assertEqual(fake.deletes, [])
+
+    def test_out_of_pool_rids_picks_only_cancelled_and_revoked(self):
+        payload = {
+            "update_records": {
+                "recA": {"存续状态": "注销"},
+                "recB": {"存续状态": "吊销"},
+                "recC": {"存续状态": "存续"},
+                "recD": {"存续状态": ["注销"]},
+                "recE": {},
+            }
+        }
+        self.assertEqual(sorted(out_of_pool_rids(payload)), ["recA", "recB", "recD"])
+        self.assertEqual(out_of_pool_rids({"update_records": {}}), [])
+        self.assertEqual(out_of_pool_rids({}), [])
+
+    def test_archive_gate_blocks_until_plan_is_closed(self):
+        # 没有计划文件：本批无注销 → clean
+        self.assertEqual(archive_gate(None)["status"], "pending")
+        self.assertEqual(archive_gate({"creates": [], "skipped": []})["status"], "clean")
+        # 有待建记录 → pending，且要报出企业名
+        pending = archive_gate(
+            {"creates": [{"rid": "recA", "name": "甲公司"}], "skipped": []}
+        )
+        self.assertEqual(pending["status"], "pending")
+        self.assertEqual(pending["pending"], 1)
+        self.assertIn("甲公司", pending["message"])
+        # 全部已在 03 → done
+        done = archive_gate(
+            {"creates": [], "skipped": [{"rid": "recA", "name": None, "reason": "gone_from_pool"}]}
+        )
+        self.assertEqual(done["status"], "done")
+
+    def test_notify_refuses_when_archive_pending(self):
+        """本批查出注销却没归档，notify --live 必须拒绝，且一条消息都不发。"""
+        fake, rid = self.archive_setup(run_id="gate-block")
+        # 此时只做到 verify，还没跑 archive-plan；本批确实有一家注销
+        fake.messages = []
+        with self.assertRaises(StateError) as ctx:
+            notify_command(self.tmp, "gate-block", live=True, runner=fake)
+        self.assertIn("归档", str(ctx.exception))
+        self.assertEqual(fake.messages, [], "归档未完成时不得发出成功通知")
+
+    def test_notify_allows_after_archive_closed(self):
+        """归档闭环后 notify 才放行。"""
+        fake, rid = self.archive_setup(run_id="gate-pass")
+        archive_plan_command(self.tmp, "gate-pass", runner=fake)
+        archive_write_command(self.tmp, "gate-pass", live=True, runner=fake)
+        archive_purge_command(self.tmp, "gate-pass", live=True, runner=fake)
+        result = notify_command(self.tmp, "gate-pass", live=True, runner=fake)
+        self.assertTrue(result["sent"])
+        self.assertEqual(result.get("archive_gate", {}).get("status", "done"), "done")
 
 
 def archive_fields_envelope_names():

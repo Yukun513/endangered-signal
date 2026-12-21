@@ -26,7 +26,9 @@ from .core import (
     SelectionError,
     SpoolError,
     VerificationError,
+    archive_gate,
     archive_plan,
+    out_of_pool_rids,
     build_create_payload,
     build_delete_payload,
     build_summary,
@@ -1069,6 +1071,42 @@ def banner_pending_command(workdir: Path, run_id: str) -> dict[str, Any]:
     return result
 
 
+def _archive_gate_for(store: RunStore) -> dict[str, Any]:
+    """notify 前的归档闸门。只读本地文件，不发任何网络请求。
+
+    判据优先级：
+      1. archive_plan.json 存在但没建完 → pending
+      2. archive_verification.json 全部 ok 且 01 已删 → done
+      3. 没有 plan 时按 payload 里的存续状态兜底判断 → 有注销/吊销即 pending
+    """
+    state = store.manifest()["state"]
+    if state in ("archived", "archive_done"):
+        return {"status": "done", "pending": 0, "message": "归档已完成"}
+
+    plan_path = store.run_dir / "archive_plan.json"
+    if plan_path.exists():
+        try:
+            return archive_gate(read_json(plan_path))
+        except Exception:  # 计划文件损坏时按未完成处理，宁可拦下也不放过
+            return {"status": "pending", "pending": 0, "message": "归档计划读取失败"}
+
+    # 还没生成计划：直接从 payload 看本批有没有该出池的
+    try:
+        payload_path = store.run_dir / "payload.json"
+        if not payload_path.exists():
+            return {"status": "clean", "pending": 0, "message": "无 payload"}
+        rids = out_of_pool_rids(read_json(payload_path))
+    except Exception:
+        return {"status": "clean", "pending": 0, "message": "payload 读取失败"}
+    if not rids:
+        return {"status": "clean", "pending": 0, "message": "本批无注销/吊销"}
+    return {
+        "status": "pending",
+        "pending": len(rids),
+        "message": f"本批查出{len(rids)}家注销/吊销但未生成归档计划",
+    }
+
+
 def notify_command(
     workdir: Path,
     run_id: str,
@@ -1081,6 +1119,7 @@ def notify_command(
     store = RunStore(workdir, run_id)
     with store.operation():
         manifest = store.manifest()
+        gate = {"status": "clean", "pending": 0, "message": ""}
         if manifest["state"] == "no_work":
             selection = manifest.get("selection") or {}
             skipped = selection.get("review_skipped") or 0
@@ -1095,15 +1134,33 @@ def notify_command(
             )
             if manifest["state"] not in sealed_states or not (store.run_dir / "seal.json").exists():
                 raise StateError("success notification requires a sealed full readback")
+            # 2026-12-21 闸门：本批查出注销/吊销却没把归档三步跑完，就不许收尾。
+            # 历史上 9 个批次 17 家就是在这一步被静默漏掉的（跑到 notify 就结束）。
+            gate = _archive_gate_for(store)
             preview = read_json(store.run_dir / "preview.json")
             message = build_summary(
                 preview, manifest["selection"], archived=int(manifest.get("archived") or 0)
             )
+            if gate["status"] == "pending":
+                message += f"　⚠️{gate['message']}（归档未完成）"
         write_json(store.run_dir / "notification_preview.json", {"to": USER_ID, "text": message})
         if dry_run:
-            return {"ok": True, "dry_run": True, "message": message, "sent": False}
+            return {
+                "ok": True,
+                "dry_run": True,
+                "message": message,
+                "sent": False,
+                "archive_gate": gate,
+            }
         if not live:
             raise StateError("notify requires --live or --dry-run")
+        # 未跑完归档就发成功通知 = 把「查出注销却没出池」这件事藏起来。
+        # 这里硬拦，并明确告诉调度方下一步该跑什么。
+        if manifest["state"] != "no_work" and gate["status"] == "pending":
+            raise StateError(
+                f"{gate['message']}；请先执行 archive-plan → archive-write --live → archive-purge --live，"
+                "归档闭环后才允许 notify"
+            )
         response = invoke(
             store,
             ["im", "+messages-send", "--user-id", USER_ID, "--text", message],
