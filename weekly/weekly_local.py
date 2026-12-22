@@ -53,6 +53,65 @@ PROJECT_INDEX_FILE = "project_index.json"
 # 2026-12-07 定版：总分尺度改为 0–100，bonus 按同比例放大 10 倍（等效强度不变）。
 FRESH_SIGNAL_BONUS = 4.0      # 本期新查核且带司法信号
 EVIDENCE_CHANGED_BONUS = 3.0  # 本期证据/标签有变化
+# 交叉命中：≥2 个独立来源（票交所/欠税/执行/破产网）指向同一家企业。
+# 2026-12-22 用户定版。与上面两项不同，它是**持续状态**而非本期事件，故可叠加。
+# 取 3.0 与「证据有变化」同量级：足以在名单里被看见，又不至于压过风险分本身。
+CROSS_HIT_BONUS = 3.0
+
+# ────────────── 地域闸门（2026-12-22 用户定版：只要川渝）──────────────
+# 现实约束：表01 **没有地域字段**，登记信息里也没有省市区。唯一可靠的线索是
+# 企业名称里的行政区划（"四川XX" / "成都XX" / "重庆XX" / "奉节县XX"）。
+# 这个判断必然是**不完整**的：名称不含地名的（如"朗基地产集团"）无法归类。
+#
+# 因此策略是「宁可放过、不可错杀」：
+#   · 名称命中川渝地名 → 认定在川渝
+#   · 名称明确命中外省地名 → 认定在外地
+#   · 两者都不命中（无地名）→ **放行**，不因判不出就砍掉
+# 判不出的放行是有意的：错杀一个真商机的代价，远大于多留一个外省企业。
+TARGET_REGION_MARKS = (
+    # 四川：省名 + 地级市/州 + 常见区县
+    "四川", "成都", "绵阳", "德阳", "宜宾", "泸州", "南充", "乐山", "眉山",
+    "遂宁", "内江", "自贡", "达州", "广安", "巴中", "雅安", "资阳", "广元",
+    "攀枝花", "凉山", "阿坝", "甘孜", "简阳", "都江堰", "彭州", "崇州",
+    "邛崃", "江油", "什邡", "广汉", "峨眉", "阆中", "射洪", "仁寿",
+    "奉节", "万州", "涪陵", "永川", "合川", "江津", "綦江", "大足",
+    "璧山", "铜梁", "潼南", "荣昌", "开州", "梁平", "垫江", "忠县",
+    # 重庆其余区县（2026-12-22 补：武隆漏列曾误杀一家真实的重庆分公司）
+    "武隆", "黔江", "长寿", "南川", "丰都", "城口", "巫溪", "巫山",
+    "云阳", "石柱", "秀山", "酉阳", "彭水", "万盛", "双桥",
+    # 四川其余区县（高频出现在企业名里的）
+    "金堂", "新津", "蒲江", "大邑", "泸县", "合江", "叙永", "古蔺",
+    "中江", "罗江", "三台", "盐亭", "梓潼", "北川", "平武",
+    "苍溪", "剑阁", "旺苍", "青川", "蓬溪", "大英", "威远", "资中",
+    "犍为", "井研", "夹江", "沐川", "峨边", "马边",
+    "南部", "营山", "蓬安", "仪陇", "西充", "洪雅", "丹棱", "青神",
+    "高县", "珙县", "筠连", "兴文", "屏山", "长宁",
+    "岳池", "武胜", "邻水", "宣汉", "开江", "大竹", "渠县",
+    "南江", "通江", "平昌", "安岳", "乐至", "石棉", "天全", "芦山", "宝兴",
+    # 重庆：直辖市名 + 市辖区县
+    "重庆", "渝", "两江新区", "西部科学城",
+)
+# 明确的外省地名。只列在建企业名里高频出现的，不求全——漏掉的会落到「无地名→放行」。
+OTHER_REGION_MARKS = (
+    "北京", "上海", "天津", "河北", "山西", "内蒙古", "辽宁", "吉林", "黑龙江",
+    "江苏", "浙江", "安徽", "福建", "江西", "山东", "河南", "湖北", "湖南",
+    "广东", "广西", "海南", "贵州", "云南", "西藏", "陕西", "甘肃", "青海",
+    "宁夏", "新疆", "香港", "澳门", "台湾",
+    "宁波", "深圳", "广州", "杭州", "南京", "苏州", "武汉", "西安", "郑州",
+    "济南", "青岛", "合肥", "长沙", "福州", "厦门", "昆明", "贵阳", "南宁",
+    "石家庄", "太原", "沈阳", "大连", "长春", "哈尔滨", "南昌", "兰州",
+    "佛山", "东莞", "珠海", "无锡", "常州", "温州", "绍兴", "嘉兴",
+)
+
+
+def _is_group_member(record: dict[str, Any]) -> bool:
+    """是否属于某个已知集团（GROUP_MARKS 命中「集团归属」）。
+
+    集团成员不受地域闸门约束：母体注册地常在外省（宁波、深圳、上海），
+    它的价值是判断风险，不是拿来接触的。见地域闸门处的说明。
+    """
+    affiliation = text(record.get("集团归属"))
+    return any(mark in affiliation for _, mark in GROUP_MARKS)
 STALE_PENALTIES = ((5, 5.0), (3, 3.0))  # 连续在榜且无变化：≥5 期 −5、≥3 期 −3
 REVIEW_WINDOW_DAYS = 6        # 本期窗口：含当日回溯 7 天
 # 计划触发槽位：周四 16:00（Asia/Shanghai）。落在容差窗口内才视为计划任务；
@@ -304,6 +363,36 @@ def follow(record: dict[str, Any]) -> str:
 
 def rec_name(record: dict[str, Any]) -> str:
     return text(record.get("债务人 全称") or record.get("债务人")) or "全称待核"
+
+
+def in_target_region(record: dict[str, Any]) -> bool:
+    """企业是否在川渝。判不出（名称无地名）时返回 True，即放行。
+
+    为什么要放行而不是排除：表01 没有地域字段，「只要川渝」只能靠名称里的
+    行政区划推断，必然有盲区（"朗基地产集团"这类不含地名的判不出来）。
+    错杀一个真商机的损失，大于多留一个外省企业的成本。判不出就留。
+
+    分公司要特殊处理（2026-12-22 修）：名称形如
+    「福建中宏达建设发展有限公司武隆分公司」，前面是母体注册地、后面才是
+    实际经营地。业务半径看的是**分公司所在地**，不是母体在哪注册。
+    所以先剥掉「XX分公司」里的 XX 单独判断，命中川渝就放行。
+    """
+    name = rec_name(record) or ""
+
+    # 分公司：取「分公司」之前的地名作为经营地。武隆属重庆 → 放行。
+    m = re.search(r"([\u4e00-\u9fa5]{2,8})(?:分|办事处|项目部)", name)
+    if m:
+        branch = m.group(1)
+        if any(mark in branch for mark in TARGET_REGION_MARKS):
+            return True
+        if any(mark in branch for mark in OTHER_REGION_MARKS):
+            return False
+
+    if any(mark in name for mark in TARGET_REGION_MARKS):
+        return True
+    if any(mark in name for mark in OTHER_REGION_MARKS):
+        return False
+    return True
 
 
 def signal_date(record: dict[str, Any]) -> str:
@@ -1213,19 +1302,30 @@ def _row_bonus(
     evidence_unchanged: bool,
     change: dict[str, Any],
 ) -> float:
-    """排序第四轴：本周真有变化的行上前，长期无变化的常驻行下沉。"""
+    """排序第四轴：本周真有变化的行上前，长期无变化的常驻行下沉。
+
+    交叉命中（2026-12-22 用户定版）：≥2 个独立来源指向同一家企业时 +3。
+    这一项与「本期变化」性质不同——变化是**事件**（这周发生了事），交叉命中是
+    **状态**（这家的结论一直更可信）。所以它不是互斥分支，而是叠加项：
+    本周新查核 +4 与交叉命中 +3 可以同时拿到。
+    """
     fresh = change.get("fresh") or set()
     changed = change.get("changed_names") or set()
     names = [rec_name(record) for record in members]
+    bonus = 0.0
     if any(name in fresh for name in names):
-        return FRESH_SIGNAL_BONUS
-    if any(name in changed for name in names):
-        return EVIDENCE_CHANGED_BONUS
-    if streak >= 3 and evidence_unchanged:
+        bonus = FRESH_SIGNAL_BONUS
+    elif any(name in changed for name in names):
+        bonus = EVIDENCE_CHANGED_BONUS
+    elif streak >= 3 and evidence_unchanged:
         for threshold, penalty in STALE_PENALTIES:
             if streak >= threshold:
-                return -penalty
-    return 0.0
+                bonus = -penalty
+                break
+    # 交叉命中是持续状态，不参与上面的互斥判断，直接叠加。
+    if any(_dual().is_cross_hit(m) for m in members):
+        bonus += CROSS_HIT_BONUS
+    return bonus
 
 
 def window_delta(current: dict[str, int], previous: Any) -> dict[str, int]:
@@ -1508,6 +1608,15 @@ def build_report(
         rec_name(r) for r in records if any(k in text(r.get("存续状态")) for k in ("注销", "吊销"))
     }
     reach_ok = [r for r in reach if not is_flagged(r) and rec_name(r) not in closed_by_status]
+
+    # 地域闸门（2026-12-22 用户定版）：「只要川渝的」。
+    # 但要分清两件事，否则会切断集团穿透链：
+    #   · **被推荐/被触达的主体** 限川渝——这是业务半径，谈客户要在能到的范围内；
+    #   · **集团母体/关联平台** 不受地域限制——母体注册在宁波、深圳、上海很常见，
+    #     它的作用是判断「这家人有没有病」，不是拿来接触的。砍掉母体就看不出风险。
+    # 所以闸门只作用于「独立企业」单条行，集团成员一律放行（由集团聚合统一处理）。
+    out_of_region = [r for r in reach_ok if not in_target_region(r)]
+    reach_ok = [r for r in reach_ok if in_target_region(r) or _is_group_member(r)]
 
     groups: dict[str, list[dict[str, Any]]] = {}
     singles: list[dict[str, Any]] = []
@@ -2590,6 +2699,18 @@ def render_xml(report: Report) -> str:
                 f"司法压力软饱和 x/(x+{JUDICIAL_K:g})。"
                 "预估 ≥1000 亿凡属企查查免费页口径（疑关联方资产混入）一律压到 10 亿参与排序，"
                 "不当真实体量引用。</p>"
+                "<p><b>地域口径</b>（2026-12-22 定版）：被推荐与被触达的主体限川渝"
+                "（四川、重庆）；<b>集团母体与关联平台不受地域限制</b>——母体注册在宁波、深圳、上海很常见，"
+                "它的作用是判断「这家人有没有病」，不是拿来接触的，砍掉母体就看不出风险。"
+                "分公司按分公司所在地判，不按母体注册地（「福建X公司武隆分公司」算重庆）。"
+                "表01 无地域字段，只能按名称里的行政区划推断；<b>名称判不出的放行</b>，"
+                "不因判不出就砍掉——错杀一个真商机的代价大于多留一个外省企业。</p>"
+                "<p><b>交叉验证</b>（2026-12-22 定版）：同一家企业被多个独立来源命中时<b>不重复登记</b>，"
+                "只记「交叉验证源」与「交叉命中数」。两个独立来源指向同一家，说明这不是误报，"
+                "所以<b>延长半衰期</b>（120→180 天）并在排序上加 "
+                f"{CROSS_HIT_BONUS:g} 分。这里特意<b>不给综合分加常数</b>——那会把名单进一步推向"
+                "「已经出事」的一端，而要找的是还没出事的。延长半衰期的含义是「这个结论能信得更久」，"
+                "对新信号几乎无影响，对三个月前的老信号影响最大。</p>"
                 "<p><b>在榜期数口径</b>：「连续第 N 期在榜」按本地名单留档逐周计数（留档含 W4 及以后，W4 名单按当周实际发出的稿回填；"
                 "W1–W3 未留档不计入，故该数字是下限而不是绝对期数）。</p>"
                 f"<p><b>名单构成口径</b>（2026-12-09 定版）：共 {MAX_ROWS} 行＝至多 {MAX_ROWS - NEW_FACE_SLOTS} 行在跟"

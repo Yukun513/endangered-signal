@@ -224,6 +224,88 @@ def days_since(row, as_of):
     return 365
 
 
+# ============================================================
+# 二·六、交叉验证（2026-12-22 用户定版）
+# ============================================================
+# 用户原话：「如果和票交所数据源出现重合企业不要重复登记，但是打分可以提高」。
+#
+# 为什么不重复登记：同一家企业被两个源命中，本质上还是**一家企业**。重复登记会
+#   让名单虚胖、集团聚合重复计成员、在池天数失真。所以新源只往已有记录上打标签。
+#
+# 为什么提高打分：两个**独立**来源指向同一家企业，说明这个信号不是误报。
+#   但**不能直接给综合分加常数**——双分制下那会把名单进一步推向「已经出事」的
+#   那一端，而业务要的是往前找。所以真正该提的是「这个结论能信多久」和
+#   「排序时该不该优先」，不是风险判断本身。
+#
+# 三条落地：
+#   ① 不新建记录，只加「交叉验证源」「交叉命中数」两个字段
+#   ② 交叉命中 ≥2 源 → 半衰期延长（120 → 180 天），表达「更可信、衰减更慢」
+#   ③ 排序加成 +3（与「证据有更新」同量级），让它在名单里能被看见
+
+CROSS_SOURCE_FIELD = "交叉验证源"
+CROSS_COUNT_FIELD = "交叉命中数"
+
+# 参与交叉验证的源标识。写在新字段里，用中文短名便于人工核对。
+CROSS_SRC_PIAOJIAO = "票交所"
+CROSS_SRC_TAX = "欠税"
+CROSS_SRC_EXEC = "执行"
+CROSS_SRC_BANKRUPT = "破产网"
+
+# 交叉命中时的半衰期下限：单源 120 天 → 交叉 180 天。
+# 取 180 而不是更长：基本面仍需按季复核，无限延长会让老信号永不衰减。
+CROSS_HALFLIFE = 180
+CROSS_HALFLIFE_MIN_SOURCES = 2
+
+
+def cross_sources(row):
+    """读「交叉验证源」字段，返回去重后的源标识集合。
+
+    容忍多选字段的两种返回形态：列表 / 逗号或顿号分隔的字符串。
+    空值返回空集合（不是 None）——没有交叉命中是正常的，不需要区分「没填」。
+    """
+    v = row.get(CROSS_SOURCE_FIELD)
+    if v is None:
+        return set()
+    if isinstance(v, list):
+        items = v
+    else:
+        items = re.split(r"[,，、;；\s]+", str(v))
+    out = set()
+    for it in items:
+        t = str(it).strip()
+        if t:
+            out.add(t)
+    return out
+
+
+def cross_count(row):
+    """交叉命中数：优先读字段，字段缺失时按 cross_sources 的个数推算。
+
+    为什么不完全信字段：字段是人工/采集端写的，可能漏填。源集合是更硬的证据，
+    两者不一致时取**较大值**，宁可认「有多源命中」也不漏判。
+    """
+    declared = _num(row, CROSS_COUNT_FIELD)
+    actual = len(cross_sources(row))
+    if declared is None:
+        return actual
+    return max(int(declared), actual)
+
+
+def is_cross_hit(row):
+    """是否构成交叉命中（≥2 个独立来源）。"""
+    return cross_count(row) >= CROSS_HALFLIFE_MIN_SOURCES
+
+
+def halflife_for(row, src):
+    """半衰期（天）：交叉命中时延长到 CROSS_HALFLIFE，否则按来源分档。
+
+    这是「提高打分」的落点——不是加常数，而是让可信的结论衰减更慢。
+    """
+    if is_cross_hit(row):
+        return max(CROSS_HALFLIFE, HALFLIFE.get(src, 120))
+    return HALFLIFE.get(src, 120)
+
+
 def _log_norm(x, cap):
     """对数归一到 0~1；x<=0 返回 0，x>=cap 返回 1。"""
     if x <= 0:
@@ -269,7 +351,8 @@ def risk_score(row, as_of):
     else:
         core = (base ** 0.55) * (js ** 0.35) * ((0.15 + 0.85 * dens) ** 0.10)
 
-    fresh = 0.5 ** (days_since(row, as_of) / HALFLIFE.get(src, 120))
+    # 半衰期：交叉命中时延长（见二·六节），否则按来源分档。
+    fresh = 0.5 ** (days_since(row, as_of) / halflife_for(row, src))
     if "待核实" in str(row.get("窗口状态")):
         fresh *= 0.80
 

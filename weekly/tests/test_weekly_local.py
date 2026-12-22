@@ -1984,5 +1984,119 @@ class ScoringSwitchTests(unittest.TestCase):
         self.assertGreaterEqual(both, only_strong - 0.01)
 
 
+class CrossValidationTests(unittest.TestCase):
+    """2026-12-22 用户定版：交叉验证与川渝地域闸门。
+
+    用户原话：「只要川渝的」+「和票交所重合的企业不要重复登记，但打分可以提高」。
+
+    这里锁三件事：
+      ① 地域闸门只拦「明确在外省」的，判不出就放行（不砍真商机）
+      ② 集团成员不受地域限制（母体在外省也要参与风险判断）
+      ③ 交叉命中靠**延长半衰期**提分，不是直接加常数
+    """
+
+    def setUp(self):
+        sys.path.insert(0, str(ROOT))
+        from snapshot import scoring as sc
+        self.sc = sc
+        self.as_of = dt.datetime(2026, 12, 22, 16, 0, tzinfo=sc.CST)
+
+    def _rec(self, name="测试企业", **over):
+        rec = {
+            "债务人": name,
+            "信号源": "SRC票交所",
+            "信号明细": "A10(票交所月榜未披露(月榜202611))x0.5^1d/60d≈9.9",
+            "司法标签": "执x20；终x5；失x2；限x8",
+            "财产线索数": 200,
+            "预估价值(亿)": 12.0,
+            "信号日期": "2026-12-20T00:00:00.000+08:00",
+            "窗口状态": ["可触达"],
+        }
+        rec.update(over)
+        return rec
+
+    def test_region_gate_blocks_only_known_other_provinces(self):
+        """地域：川渝放行、外省拦截、无地名放行（判不出不砍）。"""
+        for name in ("成都空港一心湖建设有限公司", "重庆百盐乡村建设有限公司",
+                     "四川中科达信建设发展有限公司", "奉节县白盐工程勘察设计有限公司"):
+            self.assertTrue(wl.in_target_region({"债务人": name}), f"{name} 应判在川渝")
+        for name in ("宁波远懿昌邦投资管理合伙企业（有限合伙）", "西安百益实业有限公司",
+                     "上海协信小镇建设发展有限公司", "北京某某科技有限公司"):
+            self.assertFalse(wl.in_target_region({"债务人": name}), f"{name} 应判在外省")
+        # 无地名 → 放行。这条是特意留的口子，改动前先想清楚误杀代价。
+        for name in ("朗基地产集团有限公司", "某某无名企业有限公司"):
+            self.assertTrue(wl.in_target_region({"债务人": name}), f"{name} 判不出，应放行")
+
+    def test_branch_office_uses_its_own_location(self):
+        """分公司按「分公司所在地」判，不按母体注册地（2026-12-22 修的真实误杀）。
+
+        「福建中宏达建设发展有限公司武隆分公司」：母体在福建，经营地在重庆武隆。
+        业务半径看的是能上门的那个地址，第一版按母体地名拦掉了它，是错的。
+        """
+        branch = {"债务人": "福建中宏达建设发展有限公司武隆分公司"}
+        self.assertTrue(wl.in_target_region(branch), "武隆属重庆，应放行")
+        # 反向：母体在川渝、分公司在外省 → 应拦
+        reverse = {"债务人": "成都某某建设有限公司宁波分公司"}
+        self.assertFalse(wl.in_target_region(reverse), "宁波分公司应拦")
+
+    def test_group_member_bypasses_region_gate(self):
+        """集团成员不受地域限制——母体注册在外省也要参与风险判断。"""
+        member = {"债务人": "宁波远吉朗融投资管理合伙企业", "集团归属": "朗基系"}
+        self.assertTrue(wl._is_group_member(member))
+        self.assertFalse(wl.in_target_region(member), "该名称本身判在外省")
+        solo = {"债务人": "宁波远吉朗融投资管理合伙企业", "集团归属": "独立企业(待核)"}
+        self.assertFalse(wl._is_group_member(solo))
+
+    def test_cross_hit_extends_halflife_not_base_score(self):
+        """交叉命中提分靠延长半衰期，不是加常数。"""
+        single = self._rec()
+        cross = self._rec(**{"交叉验证源": ["票交所", "欠税"], "交叉命中数": 2})
+        self.assertFalse(self.sc.is_cross_hit(single))
+        self.assertTrue(self.sc.is_cross_hit(cross))
+        self.assertEqual(self.sc.halflife_for(single, "票交所·当期在榜"), 120)
+        self.assertEqual(self.sc.halflife_for(cross, "票交所·当期在榜"), 180)
+
+    def test_cross_hit_matters_most_for_old_signals(self):
+        """越老的信号，交叉命中拉开的差距越大——这正是设计意图。
+
+        新信号刚发生，本来就该高分，不该因「更可信」再抬高；
+        老信号靠单源会快速衰减，交叉命中让它衰减得慢一点。
+        """
+        day0 = self._rec()
+        day0_cross = self._rec(**{"交叉验证源": ["票交所", "欠税"], "交叉命中数": 2})
+        near_gap = self.sc.risk_score(day0_cross, self.as_of) - self.sc.risk_score(day0, self.as_of)
+
+        old = self._rec(**{"信号日期": "2026-06-25T00:00:00.000+08:00"})
+        old_cross = self._rec(**{"信号日期": "2026-06-25T00:00:00.000+08:00",
+                                 "交叉验证源": ["票交所", "欠税"], "交叉命中数": 2})
+        old_gap = self.sc.risk_score(old_cross, self.as_of) - self.sc.risk_score(old, self.as_of)
+
+        self.assertGreaterEqual(near_gap, -0.01)
+        self.assertGreater(old_gap, near_gap, "老信号的交叉命中收益应更大")
+
+    def test_cross_count_tolerates_string_and_missing(self):
+        """交叉命中数容忍字符串/多选列表；字段缺失时按源个数推算，取较大值。"""
+        sc = self.sc
+        self.assertEqual(sc.cross_count({"交叉验证源": "票交所,欠税"}), 2)
+        self.assertEqual(sc.cross_count({"交叉验证源": ["票交所", "欠税", "执行"]}), 3)
+        self.assertEqual(sc.cross_count({}), 0)
+        # 字段写 3、实际只填 2 源 → 取较大值，宁可认多源也不错判
+        self.assertEqual(sc.cross_count({"交叉命中数": 3, "交叉验证源": ["票交所", "欠税"]}), 3)
+
+    def test_cross_hit_bonus_is_additive_not_exclusive(self):
+        """交叉命中是「状态」，与「本期变化」这个「事件」可叠加。"""
+        rec = self._rec(**{"交叉验证源": ["票交所", "欠税"], "交叉命中数": 2})
+        plain = self._rec()
+        no_change = {"fresh": set(), "changed_names": set()}
+        self.assertEqual(wl._row_bonus([plain], 0, False, no_change), 0.0)
+        self.assertEqual(wl._row_bonus([rec], 0, False, no_change), wl.CROSS_HIT_BONUS)
+        # 本周新查核 +4 与交叉命中 +3 同时命中 → 7
+        fresh = {"fresh": {"测试企业"}, "changed_names": set()}
+        self.assertEqual(
+            wl._row_bonus([rec], 0, False, fresh),
+            wl.FRESH_SIGNAL_BONUS + wl.CROSS_HIT_BONUS,
+        )
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
