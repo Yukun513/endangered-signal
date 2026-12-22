@@ -510,6 +510,91 @@ def total_score(record: dict[str, Any], as_of: datetime) -> float:
     return weighted_total(*score_components(record, as_of))
 
 
+# ────────────────── 评分口径切换：双分制（2026-12-22 定版）──────────────────
+# 用户原话「直接切换双分制」。切换点是排序用的总分，不是重写全部逻辑：
+# 三个入口（rank_record / _group_key / single_order）都经过 total_score，
+# 而 bonus 是在外层加的，所以只要把这里换掉，加成逻辑自动保留、无需改动。
+#
+# 为什么换：实测 386 家，旧公式名义权重 (0.30, 0.35, 0.35)，但 J 司法项
+# 用 x/(x+100) 软饱和后均值只有 0.055，**实际仅贡献 1.9 分**——占三成五
+# 权重的一项形同虚设。而司法执行记录恰是破产重整最核心的先行指标。
+# 双分制的风险分里司法是主项，386 家无一家为 0、93 家超过 50，真的参与了排序。
+#
+# 旧公式不删：SCORING_MODE 可切回 legacy 做对照，也是回测的对照组。
+SCORING_MODE = os.environ.get("WEEKLY_SCORING", "dual")  # dual | legacy
+
+_dual_module = None
+
+
+def _dual():
+    """惰性导入 snapshot.scoring，避免模块级循环依赖。"""
+    global _dual_module
+    if _dual_module is None:
+        if str(BASE_DIR) not in sys.path:
+            sys.path.insert(0, str(BASE_DIR))
+        from snapshot import scoring as _s
+        _dual_module = _s
+    return _dual_module
+
+
+def dual_total(record: dict[str, Any], as_of: datetime) -> float:
+    """双分制综合分 = 0.6×风险 + 0.4×机会（与 04 表完全同一套公式）。
+
+    缺机会分（未评资产）时 snapshot.total_score 按 risk×0.85 处理，
+    不归零——「极危险但无资产线索」恰恰是最该核实的对象。
+    """
+    sc = _dual()
+    risk = sc.risk_score(record, as_of)
+    opp = sc.opp_score(record, as_of)
+    total = sc.total_score(risk, opp)
+    return round(float(total or 0.0), 2)
+
+
+def order_score(record: dict[str, Any], as_of: datetime) -> float:
+    """排序用总分。默认双分制，WEEKLY_SCORING=legacy 可切回旧公式。"""
+    if SCORING_MODE == "legacy":
+        return total_score(record, as_of)
+    return dual_total(record, as_of)
+
+
+# 附录A 口径文案要引用的双分制常量。从 snapshot.scoring 取，保证报告里写的
+# 数和实际算的数同源——硬编码在文案里迟早会跟公式漂移。
+def _dual_constants() -> dict[str, Any]:
+    sc = _dual()
+    return {
+        "W_RISK": sc.W_RISK,
+        "W_OPP": sc.W_OPP,
+        "J_W": sc.J_W,
+    }
+
+
+def group_order_score(members: Sequence[dict[str, Any]], as_of: datetime) -> float:
+    """集团聚合总分。
+
+    双分制下集团怎么算：成员风险取**最强成员**（集团曝光由最出险的那家代表），
+    机会取**求和后软饱和**（集团资产是可累加的整体）。这与旧口径
+    「司法求和、其余取最大」的直觉一致，但换成双分制的量纲。
+    """
+    if SCORING_MODE == "legacy":
+        return group_total_score(members, as_of)
+    if not members:
+        return 0.0
+    sc = _dual()
+    risk = max(sc.risk_score(m, as_of) for m in members)
+    opp_each = [sc.opp_score(m, as_of) for m in members]
+    known = [o for o in opp_each if o is not None]
+    # 集团资产按成员累加后压回 0~100 量纲：用 1-(1-x) 的补偿式会失真，
+    # 这里取「最大成员 + 其余成员的边际贡献打折」，既有累加又不让家数直接乘上去。
+    if known:
+        known.sort(reverse=True)
+        opp = known[0] + sum(known[1:]) * 0.35
+        opp = min(100.0, opp)
+    else:
+        opp = None
+    total = sc.total_score(risk, opp)
+    return round(float(total or 0.0), 2)
+
+
 def group_components(
     members: Sequence[dict[str, Any]], as_of: datetime
 ) -> tuple[float, float, float]:
@@ -568,7 +653,7 @@ def rank_record(record: dict[str, Any], as_of: datetime) -> float:
     而 decayed_score 在全库里大面积并列（曾有 234 家同时 7.9），
     于是名单实际由静态字段「重信号序第N」决定，导致连续多期不变。
     """
-    return total_score(record, as_of)
+    return order_score(record, as_of)
 
 
 def is_flagged(record: dict[str, Any]) -> bool:
@@ -1252,7 +1337,7 @@ def _group_key(members: Sequence[dict[str, Any]], as_of: datetime, bonus: float 
     旧口径把 bonus 放在元组第三位，只有前两轴完全相同时才生效，
     而前两轴又几乎处处相等，结果 bonus 形同虚设；现在它直接加减在连续分数上。
     """
-    return group_total_score(members, as_of) + bonus
+    return group_order_score(members, as_of) + bonus
 
 
 def load_project_index(cfg: Config | None = None) -> dict[str, Any] | None:
@@ -1659,7 +1744,7 @@ def build_report(
             == _evidence_fingerprint(evidence_short),
             change,
         )
-        return total_score(record, as_of) + bonus
+        return order_score(record, as_of) + bonus
 
     single_pool = sorted(single_pool, key=single_order, reverse=True)
 
@@ -2453,35 +2538,58 @@ def render_xml(report: Report) -> str:
     if not report.candidates:
         parts.append("<p>本期无可展开推荐企业。</p>")
 
+    # 附录A 要引用的双分制常量，从 snapshot.scoring 取，保证文案与公式同源。
+    _dc = _dual_constants()
+    _w_risk, _w_opp, _j_w = _dc["W_RISK"], _dc["W_OPP"], _dc["J_W"]
+
     parts.extend(
         [
             '<h2 folded="true">附录</h2>',
             '<h3 folded="true">附录A 方法与口径</h3>',
             (
-                f"<p><b>排序口径</b>（2026-12-07 定版）：每家企业算一个 0–100 的总分，"
-                f"＝100 ×（信号新鲜度×{TOTAL_WEIGHTS[0]:.2f} ＋ 资产体量×{TOTAL_WEIGHTS[1]:.2f} "
-                f"＋ 司法压力×{TOTAL_WEIGHTS[2]:.2f}），三项各自归一到 0–1 后加权求和，"
+                # 2026-12-22 切换双分制后，这段必须跟着改：报告里写的算法不能和
+                # 实际排序不一致，否则读者按口径复算会对不上数。
+                f"<p><b>排序口径</b>（2026-12-22 定版，双分制）：每家企业算两个正交的 0–100 分，"
+                f"<b>综合分＝风险分×{_w_risk:.1f} ＋ 机会分×{_w_opp:.1f}</b>，用它排序，"
                 "外加本期变化加成（本周新查核且出现司法信号 +"
                 f"{FRESH_SIGNAL_BONUS:g}，证据有更新 +{EVIDENCE_CHANGED_BONUS:g}，"
                 f"连续 ≥3 期无变化 −{STALE_PENALTIES[1][1]:g}，≥5 期 −{STALE_PENALTIES[0][1]:g}）。</p>"
-                "<p><b>三项怎么算</b>：①<b>信号新鲜度</b>＝按「查核日期」以 60 天半衰期衰减、再乘窗口状态系数"
-                "（可触达 1.0、待核实/疑似关闭 0.5、已关闭 0）；只算衰减，不含基础分——"
-                "全库基础分几乎恒为 10，算进来会让这一轴退化成纯时钟。"
-                "衰减起点用查核日期而不是信号日期：票交所月榜月更，同一批数百家的信号日期是同一个发布日，"
-                "按它衰减等于给全库打同一个折扣、排不出先后；查核日期才是我们真正碰过这家企业的日子。"
-                "还没有查核日期的退回信号日期，不会因此白拿满分。"
-                f"②<b>资产体量</b>＝{TIER_VALUE['T1']:.1f}/{TIER_VALUE['T2']:.1f}/{TIER_VALUE['T3']:.1f}/"
-                f"{TIER_VALUE['T4']:.1f}/{TIER_VALUE['T5']:.1f}（T1→T5）为主，同档内按预估价值的数量级微调；"
-                f"未查核但已有线索的按 {PENDING_TIER_VALUE:.2f} 计——未查核≠无资产，但也不压过任何已核档；"
-                "完全无线索的记 0。预估 ≥1000 亿凡属企查查免费页口径（疑关联方资产混入）一律压到 10 亿参与排序，"
-                "不当真实体量引用。"
-                f"③<b>司法压力</b>＝（被执行×{JUDICIAL_WEIGHTS['executed']:g} ＋终本×{JUDICIAL_WEIGHTS['finished']:g} "
-                f"＋失信×{JUDICIAL_WEIGHTS['dishonest']:g} ＋限高×{JUDICIAL_WEIGHTS['limited']:g}），"
-                f"再做软饱和 x/(x+{JUDICIAL_K:g})——越往上越难加分但不封顶，"
-                "避免重灾户全撞满分而分不出高下。</p>"
-                "<p><b>集团聚合</b>：新鲜度与资产取最强成员，司法压力对全组成员求和后软饱和"
-                "（20 家成员各背 5 条被执行，压力大于 1 家背 100 条）。同集团只列一行；"
+                "<p><b>为什么拆成两个分</b>：旧口径把三样东西压成一个数，其中"
+                "「司法压力」名义占 0.35 权重，但它用软饱和 x/(x+100) 之后，"
+                "全库均值只有 0.055——实际只贡献约 2 分，等于三成五的权重形同虚设。"
+                "而司法执行记录恰恰是预重整最该看的先行指标。"
+                "拆开后风险分里司法是主项，386 家里没有一家是 0，它真的参与排序。</p>"
+                f"<p><b>① 风险分（判「会不会倒」，回测看这个）</b>＝100 × 证据强度 × 新鲜度。"
+                "证据强度按司法三态分别合成（几何平均，不是加法）："
+                "未查＝基础分^0.70 × 资产密度^0.30 × 0.75；"
+                "查过为零＝基础分^0.65 × 0.12^0.25 × 密度^0.10；"
+                "有记录＝基础分^0.55 × 司法强度^0.35 × 密度^0.10。"
+                f"司法强度＝（被执行×{_j_w['执']:g} ＋终本×{_j_w['终']:g} ＋失信×{_j_w['失']:g} "
+                f"＋限高×{_j_w['限']:g}）对数压到 0–1。"
+                "「查过为零」保留 0.12 地板而不是归零——票交所在榜本身是真实违约证据，"
+                "不因没有司法记录就抹掉，但地板把它的上限压到有司法企业之下。</p>"
+                f"<p><b>② 机会分（判「值不值得碰」）</b>＝100 × 资产规模^0.6 × 线索丰富度^0.3 × 可触达^0.1，"
+                "各项对数压缩。1亿=0.12／10亿=0.29／100亿=0.56／1000亿=0.83。"
+                "注意「预估价值」是名下财产线索的评估值，不是净资产、更不是可回收金额，"
+                "只做相对比较，不可当债权保障。</p>"
+                "<p><b>③ 新鲜度与基础分</b>：新鲜度按 0.5 的半衰期衰减，半衰期按来源分档"
+                "（票交所当期在榜 120 天／延迟披露 150 天／集团母体风险 180 天／实体穿透零命中 365 天）——"
+                "月频榜单的一期有效窗至少 30 天，用 45 天会让同一批企业仅因「月中/月末」差出一倍分。"
+                "基础分按来源定（当期在榜 1.00／集团母体风险 0.85／延迟披露 0.70／零命中 0.15），"
+                "表达的是「这条线索有多硬」：承兑人自己欠票款最直接，母体有病不等于本体有病。</p>"
+                "<p><b>集团聚合</b>：风险取最强成员（集团曝光由最出险的那家代表），"
+                "机会按成员累加后打折（最大成员全额 + 其余成员合计×0.35，封顶 100）——"
+                "集团资产是可累加的整体，但不能让家数直接乘上去。同集团只列一行；"
                 "自身有在榜信号且已查有资产的成员按自身事实单列。衰减只影响排序，不写回 Base。</p>"
+                "<p><b>旧口径对照</b>（已停用，留作回测对照组）："
+                f"综合分＝100 ×（信号新鲜度×{TOTAL_WEIGHTS[0]:.2f} ＋ 资产体量×{TOTAL_WEIGHTS[1]:.2f} "
+                f"＋ 司法压力×{TOTAL_WEIGHTS[2]:.2f}）。"
+                f"资产体量＝{TIER_VALUE['T1']:.1f}/{TIER_VALUE['T2']:.1f}/{TIER_VALUE['T3']:.1f}/"
+                f"{TIER_VALUE['T4']:.1f}/{TIER_VALUE['T5']:.1f}（T1→T5）为主，"
+                f"未查核但已有线索按 {PENDING_TIER_VALUE:.2f} 计。"
+                f"司法压力软饱和 x/(x+{JUDICIAL_K:g})。"
+                "预估 ≥1000 亿凡属企查查免费页口径（疑关联方资产混入）一律压到 10 亿参与排序，"
+                "不当真实体量引用。</p>"
                 "<p><b>在榜期数口径</b>：「连续第 N 期在榜」按本地名单留档逐周计数（留档含 W4 及以后，W4 名单按当周实际发出的稿回填；"
                 "W1–W3 未留档不计入，故该数字是下限而不是绝对期数）。</p>"
                 f"<p><b>名单构成口径</b>（2026-12-09 定版）：共 {MAX_ROWS} 行＝至多 {MAX_ROWS - NEW_FACE_SLOTS} 行在跟"

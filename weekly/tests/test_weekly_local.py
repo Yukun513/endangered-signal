@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import copy
+import datetime as dt
 import json
 import os
 import shutil
@@ -288,9 +289,22 @@ class WeeklyLocalTests(unittest.TestCase):
         self.assertIn("<b>朗基系</b>（成员2家）", report.xml)
         self.assertIn(">朗基恒兴</a>", report.xml)
         # 2026-12-07 起集团行与单条行按同一总分混排，首位由分数决定而不是「集团优先」。
-        self.assertEqual(report.candidates[0]["key"], "成都空港一心湖建设有限公司")
-        self.assertIn("1. 成都空港一心湖建设有限公司", report.xml)
-        self.assertIn("（空港系成员）", report.xml)
+        # 2026-12-22 切换双分制后首位变成「朗基系」——这里验的是**混排契约**本身：
+        # 首位的分数必须确实是最高的，而不是靠「集团优先」或固定顺序占位。
+        # 所以不断言具体企业名（那会随口径变化），改为验「首位=分数最高者」。
+        first_key = report.candidates[0]["key"]
+        self.assertIn(f"1. {first_key}", report.xml)
+        # 用同一个排序入口复算，确认首位确实是分数最高的那一个
+        scored = {c["key"]: wl.order_score(c, AS_OF) for c in report.candidates}
+        self.assertEqual(
+            first_key,
+            max(scored, key=lambda k: (scored[k], k)),
+            f"首位 {first_key} 不是分数最高的，混排契约被破坏",
+        )
+        # 集团行与单条行确实混在同一池里：既有 kind=group 也有单条
+        kinds = {c.get("kind") for c in report.candidates}
+        self.assertIn("group", kinds)
+        self.assertTrue(kinds - {"group"}, "池里应同时存在单条行")
         self.assertIn('<h3 folded="true">附录H 手工抄录的数据（谈之前核对）</h3>', report.xml)
 
     def test_list_changes_names_new_and_dropped_but_not_resident(self):
@@ -1857,6 +1871,79 @@ class SnapshotHookTests(unittest.TestCase):
         names, issue = wl._lineup_from_ledger({})
         self.assertEqual(names, set())
         self.assertIsNone(issue)
+
+
+class ScoringSwitchTests(unittest.TestCase):
+    """2026-12-22 定版：周报排序从旧公式切换到双分制。
+
+    用户原话「直接切换双分制」。切换点是排序总分，不是重写全部逻辑：
+    三个入口（rank_record / _group_key / single_order）都经过 order_score，
+    bonus 在外层加，所以加成逻辑自动保留。
+
+    这里锁两件事：① 默认就是双分制；② legacy 能回到旧值（对照组不能丢）。
+    """
+
+    def test_default_mode_is_dual(self):
+        self.assertEqual(wl.SCORING_MODE, "dual")
+
+    def test_dual_and_legacy_give_different_scores(self):
+        """两套公式必须不同——若相等说明切换没生效，等于没改。"""
+        rec = {
+            "债务人": "测试企业",
+            "信号源": "SRC票交所",
+            "信号明细": "A10(票交所月榜未披露(月榜202611))x0.5^1d/60d≈9.9",
+            "司法标签": "执x30；终x5；失x2；限x8",
+            "财产线索数": 200,
+            "预估价值(亿)": 12.0,
+            "信号日期": "2026-12-20T00:00:00.000+08:00",
+            "窗口状态": ["可触达"],
+        }
+        as_of = dt.datetime(2026, 12, 22, tzinfo=wl.TZ)
+        dual = wl.dual_total(rec, as_of)
+        legacy = wl.total_score(rec, as_of)
+        self.assertNotEqual(dual, legacy)
+        self.assertGreater(dual, 0)
+        self.assertGreater(legacy, 0)
+
+    def test_legacy_mode_restores_old_formula(self):
+        rec = {
+            "债务人": "测试企业",
+            "信号源": "SRC票交所",
+            "信号明细": "A10(票交所月榜未披露(月榜202611))x0.5^1d/60d≈9.9",
+            "司法标签": "执x3；终x0；失x0；限x0",
+            "财产线索数": 50,
+            "预估价值(亿)": 2.0,
+            "信号日期": "2026-12-20T00:00:00.000+08:00",
+            "窗口状态": ["可触达"],
+        }
+        as_of = dt.datetime(2026, 12, 22, tzinfo=wl.TZ)
+        original = wl.SCORING_MODE
+        try:
+            wl.SCORING_MODE = "legacy"
+            self.assertEqual(wl.order_score(rec, as_of), wl.total_score(rec, as_of))
+        finally:
+            wl.SCORING_MODE = original
+
+    def test_group_score_uses_strongest_risk_and_summed_opportunity(self):
+        """集团：风险取最强成员（曝光由最出险的represent），机会按成员累加后打折。"""
+        as_of = dt.datetime(2026, 12, 22, tzinfo=wl.TZ)
+        strong = {
+            "债务人": "强", "信号源": "SRC票交所",
+            "信号明细": "A10(票交所月榜未披露)x0.5^1d/60d",
+            "司法标签": "执x80；终x20；失x5；限x30",
+            "财产线索数": 500, "预估价值(亿)": 60.0,
+            "信号日期": "2026-12-20T00:00:00.000+08:00", "窗口状态": ["可触达"],
+        }
+        weak = {
+            "债务人": "弱", "信号源": "SRC集团反查",
+            "信号明细": "Σ=0(执行类全干净)", "司法标签": "执x0；终x0；失x0；限x0",
+            "财产线索数": 10, "预估价值(亿)": 0.5,
+            "信号日期": "2026-12-20T00:00:00.000+08:00", "窗口状态": ["可触达"],
+        }
+        only_strong = wl.group_order_score([strong], as_of)
+        both = wl.group_order_score([strong, weak], as_of)
+        # 加入一个弱成员，集团分不应下降（机会可累加、风险取最大）
+        self.assertGreaterEqual(both, only_strong - 0.01)
 
 
 if __name__ == "__main__":
