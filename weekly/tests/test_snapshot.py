@@ -241,5 +241,95 @@ class WriterSpoolTests(unittest.TestCase):
             shutil.rmtree(other, ignore_errors=True)
 
 
+class DeclaredFieldTests(unittest.TestCase):
+    """表01 新增「基础分」「半衰期天」（2026-12-22）——只展示、不打分。
+
+    为什么要专门测这条：表里基础分是 0~14 分数制，公式里的 base 是 0~1 系数。
+    两者量纲不同，若有人图省事把 declare 的值直接塞进 risk_score 的 base**0.7，
+    分数会爆到几百分而**不报任何错**。这里用红线测试锁住。
+    """
+
+    def test_declared_fields_are_read(self):
+        from snapshot import scoring
+
+        row = {"基础分": 10, "半衰期天": 180}
+        self.assertEqual(scoring.declared_base(row), 10.0)
+        self.assertEqual(scoring.declared_halflife(row), 180.0)
+
+    def test_zero_is_a_valid_value_not_missing(self):
+        """0 = 查过零命中，是真实结论；不能用 `if not v` 当成缺失。"""
+        from snapshot import scoring
+
+        self.assertEqual(scoring.declared_base({"基础分": 0}), 0.0)
+        self.assertIsNone(scoring.declared_base({"基础分": None}))
+        self.assertIsNone(scoring.declared_base({}))
+
+    def test_list_wrapped_and_string_values_are_tolerated(self):
+        """lark 读回的 number 可能被包成列表或字符串。"""
+        from snapshot import scoring
+
+        self.assertEqual(scoring.declared_base({"基础分": [14]}), 14.0)
+        self.assertEqual(scoring.declared_base({"基础分": "10"}), 10.0)
+        self.assertIsNone(scoring.declared_halflife({"半衰期天": 0}))
+
+    def test_declared_fields_do_not_change_risk_score(self):
+        """红线：填不填这两个字段，risk_score 必须一模一样。
+
+        2026-12-22 定版：字段只做明文记录与人工核对，打分仍走 SRC_BASE。
+        将来若真要接进公式，必须同时改这条测试并重算历史。
+        """
+        from snapshot import scoring
+
+        base_row = {
+            "信号源": "SRC票交所",
+            "信号明细": "A10(票交所月榜未披露(月榜202611))x0.5^1d/60d≈9.9",
+            "司法标签": "执x3；终x1；失x0；限x2",
+            "财产线索数": 120,
+            "预估价值(亿)": 8.5,
+            "信号日期": "2026-12-01T00:00:00.000+08:00",
+            "窗口状态": ["可触达"],
+        }
+        with_fields = dict(base_row, 基础分=10, 半衰期天=180)
+        as_of = core.parse_as_of("2026-12-22")
+
+        self.assertEqual(
+            scoring.risk_score(base_row, as_of),
+            scoring.risk_score(with_fields, as_of),
+        )
+        self.assertEqual(
+            scoring.opp_score(base_row, as_of),
+            scoring.opp_score(with_fields, as_of),
+        )
+
+    def test_field_coverage_counts(self):
+        from snapshot import scoring
+
+        rows = [
+            {"基础分": 10, "半衰期天": 120},
+            {"基础分": 0, "半衰期天": 365},
+            {"基础分": 10},          # 缺半衰期
+            {},                       # 都缺
+        ]
+        self.assertEqual(
+            scoring.field_coverage(rows),
+            {"total": 4, "filled": 2, "missing": 2},
+        )
+
+    def test_declared_mismatch_flags_wrong_field(self):
+        """字段被人手改错时必须报出来，这是它存在的首要理由。"""
+        from snapshot import scoring
+
+        rows = [
+            {"债务人": "甲", "信号明细": "A10(某信号)x0.5^1d/60d", "基础分": 10},
+            {"债务人": "乙", "信号明细": "A14(某信号)x0.5^1d/60d", "基础分": 14},
+            {"债务人": "丙", "信号明细": "Σ=0(全干净)", "基础分": 0},
+            {"债务人": "丁", "信号明细": "A10(某信号)x0.5^1d/60d", "基础分": 12},
+        ]
+        bad = scoring.declared_mismatch(rows)
+        self.assertEqual([x["name"] for x in bad], ["丁"])
+        self.assertEqual(bad[0]["字段"], 12.0)
+        self.assertEqual(bad[0]["明细"], 10)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

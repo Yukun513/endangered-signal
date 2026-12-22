@@ -121,6 +121,88 @@ def classify_source(row):
     return "其他"
 
 
+# ============================================================
+# 二·五、表内明文字段（2026-12-22 起可读，但**不参与打分**）
+# ============================================================
+# 背景：SRC_BASE / HALFLIFE 原先完全靠 classify_source() 关键词猜来源，
+# 一旦明细写法变了（改一个词、加个括号），分类就静默漂移，全库分数跟着变，
+# 而且没有任何报错。表01 已加「基础分」「半衰期天」两个数值字段，
+# 由采集端写死、人工可核可改。
+#
+# 为什么 2026-12-22 定版「只展示、不打分」：
+#   表里基础分是 0~14 的**分数制**（A10 / A14，来自 12 类信号源的加分累加），
+#   而公式里的 base 是 0~1 的**系数**（SRC_BASE）。两者量纲不同，
+#   直接代入 base**0.7 会把 10 算成 5，分数直接爆到几百分。
+#   强行归一化（除以 14）会让 385 家的系数同时变化，其中 37 家零命中企业
+#   归零、风险分直接变 0——那不是「补字段」，是换公式，会让历史不可比。
+#   所以：字段如实落库、供人工核对与后续口径调整；打分继续用 SRC_BASE。
+#   将来若要真正接入，必须一次性重算并留旧值对照，不能悄悄换。
+
+BASE_SCORE_FIELD = "基础分"
+HALFLIFE_FIELD = "半衰期天"
+
+
+def _num(row, key):
+    """取数值字段：容忍列表包裹与数字字符串；取不到返回 None。
+    注意 0 是有效值（查过零命中），不能用 `if not v` 判空。"""
+    v = row.get(key)
+    if isinstance(v, list):
+        v = v[0] if v else None
+    if isinstance(v, bool):
+        return None
+    if isinstance(v, (int, float)):
+        return float(v)
+    if isinstance(v, str):
+        t = v.strip()
+        if not t:
+            return None
+        try:
+            return float(t)
+        except ValueError:
+            return None
+    return None
+
+
+def declared_base(row):
+    """表内明文的「基础分」（0~14 分制）。仅用于展示与核对，不参与打分。"""
+    return _num(row, BASE_SCORE_FIELD)
+
+
+def declared_halflife(row):
+    """表内明文的「半衰期天」。仅用于展示与核对，不参与打分。"""
+    v = _num(row, HALFLIFE_FIELD)
+    return v if (v is not None and v > 0) else None
+
+
+def field_coverage(rows):
+    """统计有多少家的两个明文字段已填——用来看数据补齐进度。"""
+    total = len(rows)
+    filled = sum(
+        1 for r in rows
+        if declared_base(r) is not None and declared_halflife(r) is not None
+    )
+    return {"total": total, "filled": filled, "missing": total - filled}
+
+
+def declared_mismatch(rows):
+    """核对：明细里的 A<n> 与表内「基础分」是否一致，返回对不上的企业名。
+
+    这是字段的真正价值——一旦采集端写错或有人手改，这里会浮出来。
+    """
+    bad = []
+    for r in rows:
+        d = r.get("信号明细")
+        d = "".join(str(x) for x in d) if isinstance(d, list) else str(d or "")
+        m = re.search(r"A(\d+)\(", d)
+        want = int(m.group(1)) if m else 0
+        have = declared_base(r)
+        if have is None or abs(have - want) > 0.5:
+            name = r.get("债务人")
+            name = "".join(str(x) for x in name) if isinstance(name, list) else str(name or "")
+            bad.append({"name": name, "字段": have, "明细": want})
+    return bad
+
+
 def days_since(row, as_of):
     """距信号日期的天数。优先 信号日期，退化到 查核日期。"""
     v = row.get("信号日期")
