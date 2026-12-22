@@ -54,6 +54,20 @@ python -X utf8 weekly\snapshot\run.py --dry-run --from-dump base_dump\t01.ndjson
 
 线上 `weekly_local.py` 用的是**旧公式综合分**（S/A/J 加权），而 04 表存的是**双分制**。两套并存，但 04 只存双分制，不混存。
 
+### 自动触发（2026-12-22 接线）
+
+`weekly_local.py` 的 `execute_weekly()` 在 `dm_sent` 之后调用 `_snapshot_after_send()`，自动追加当期快照。此前 04 建好却只有一期，缺的不是算法而是触发点。
+
+三条保障：
+
+| 保障 | 行为 | 原因 |
+|---|---|---|
+| 一次性运行不写 | `adhoc=True` 直接跳过 | 同一天连点两次「立即运行」不该产生两个批次 |
+| 批次已存在不重写 | 返回 `skipped` | 幂等 |
+| 故障不抛错 | 返回 `ok=False` 并打到 stderr | 周报已经发出去了，快照失败不能让它看起来失败 |
+
+**adhoc 由调用点显式传入，绝不读 `ledger["preview"]`**。核查 9 个历史 adhoc 账本：`preview` 有 7 个是 `None`、1 个是 `False`、只有 1 个是 `True`。按账本字段判断，真实点「立即运行」时会写出一堆同日杂批次。调用点本来就握着 `adhoc` 布尔值，那个才是准的。
+
 区分度对比（386 家）：
 
 | 公式 | 综合分唯一取值 |
@@ -69,7 +83,7 @@ python -X utf8 weekly\snapshot\run.py --dry-run --from-dump base_dump\t01.ndjson
 2. **JSON 是列式返回**：`data.data` 是行数组、`data.fields` 是列名、`data.record_id_list` 是平行 rid 列表。按字段名索引，不能按位置硬编码。
 3. **请求体不能内联 `--json`**：100 条明细会触发「命令行太长」（cmd 上限 8191 字符）。必须落盘用 `@file`。
 4. **`@file` 必须是相对路径**：lark-cli 明确拒绝绝对路径（"relative path within current directory"）。
-5. **临时文件不能放系统 temp**：系统 temp 在 C 盘、项目在 D 盘时，`os.path.relpath` 会抛 `ValueError: path is on mount 'C:'`。必须建在 cwd 下。
+5. **临时目录锚定包目录，不用 `os.getcwd()`**：系统 temp 在 C 盘、项目在 D 盘时 `os.path.relpath` 会抛 `ValueError: path is on mount 'C:'`；而用 cwd 建目录则会在从他处调用时算出 `../..`，同样被 lark-cli 拒收。现在 `_SPOOL_DIR` 锚到 `weekly/`，**且 subprocess 一并钉 `cwd=_SPOOL_DIR`**——只改临时目录不改 cwd 是没用的，相对路径是相对子进程 cwd 算的。
 6. **单次删除上限 200 条**：一期 388 行要分两批删，否则报 "record selection exceeds maximum limit of 200"。
 7. **`+record-delete` 需要 `--yes`**：属于 high-risk-write。
 8. **select 字段读回来是数组**（`['明细']`），比较前要用 `cell()` 归一。
@@ -81,6 +95,8 @@ $env:CODEBUDDY_SAFE_DELETE_ENABLED=0
 python -X utf8 -m unittest weekly.tests.test_snapshot -v
 ```
 
-22 个用例，覆盖：基准日取整点、在池天数、分位数插值、机会分缺省、排名稳定性、摘要统计、三种记录类型、字段自检（4 类错误）、列式还原、名单读取（含坏 JSON 跳过）。
+24 个用例，覆盖：基准日取整点、在池天数、分位数插值、机会分缺省、排名稳定性、摘要统计、三种记录类型、字段自检（4 类错误）、列式还原、名单读取（含坏 JSON 跳过）、临时目录锚定与跨盘相对路径。
+
+钩子另有 7 个用例在 `weekly/tests/test_weekly_local.py` 的 `SnapshotHookTests`。
 
 `CODEBUDDY_SAFE_DELETE_ENABLED=0` 是必须的：沙箱的批量删除保护会拦 unittest 清理 tmpdir，导致 20+ 个假失败。
