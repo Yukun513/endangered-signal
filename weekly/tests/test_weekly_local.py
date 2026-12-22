@@ -6,6 +6,7 @@ import datetime as dt
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -294,8 +295,31 @@ class WeeklyLocalTests(unittest.TestCase):
         # 所以不断言具体企业名（那会随口径变化），改为验「首位=分数最高者」。
         first_key = report.candidates[0]["key"]
         self.assertIn(f"1. {first_key}", report.xml)
-        # 用同一个排序入口复算，确认首位确实是分数最高的那一个
-        scored = {c["key"]: wl.order_score(c, AS_OF) for c in report.candidates}
+        # 复算必须用**原始记录**：report.candidates 是渲染用的精简结构，
+        # 不含 信号源/信号明细/司法标签/财产线索数 等打分字段，直接喂给
+        # order_score 会全部得 0（曾如此，排序退化成 key 字典序，属于假通过）。
+        # 集团行按 GROUP_MARKS 反查成员（与 build_report 的归类同一套规则）。
+        recs = fixture_records()
+
+        def _members_of(cand):
+            if cand.get("kind") == "group":
+                for group_name, mark in wl.GROUP_MARKS:
+                    if group_name == cand["key"]:
+                        return [r for r in recs if mark in str(r.get("集团归属") or "")]
+                return []
+            return [r for r in recs if wl.rec_name(r) == cand["key"]]
+
+        scored = {}
+        for c in report.candidates:
+            members = _members_of(c)
+            if not members:
+                continue
+            scored[c["key"]] = (
+                wl.group_order_score(members, AS_OF)
+                if c.get("kind") == "group"
+                else wl.order_score(members[0], AS_OF)
+            )
+        self.assertGreater(max(scored.values()), 0, "复算全为 0——打分字段没取到")
         self.assertEqual(
             first_key,
             max(scored, key=lambda k: (scored[k], k)),
@@ -1884,7 +1908,21 @@ class ScoringSwitchTests(unittest.TestCase):
     """
 
     def test_default_mode_is_dual(self):
-        self.assertEqual(wl.SCORING_MODE, "dual")
+        """未设 WEEKLY_SCORING 时默认 dual。
+
+        必须在**没有该环境变量**的子进程里验：本进程的 SCORING_MODE 在导入时
+        就定死了，若外部恰好设了 WEEKLY_SCORING=legacy（正是回测对照组的用法），
+        直接断言本进程的值会把「正确行为」判成失败。
+        """
+        env = {k: v for k, v in os.environ.items() if k != "WEEKLY_SCORING"}
+        out = subprocess.run(
+            [sys.executable, "-X", "utf8", "-c",
+             "import weekly_local as w; print(w.SCORING_MODE)"],
+            cwd=str(Path(wl.__file__).parent),
+            env=env, capture_output=True, text=True, timeout=120,
+        )
+        self.assertEqual(out.returncode, 0, out.stderr[-800:])
+        self.assertEqual(out.stdout.strip(), "dual")
 
     def test_dual_and_legacy_give_different_scores(self):
         """两套公式必须不同——若相等说明切换没生效，等于没改。"""
