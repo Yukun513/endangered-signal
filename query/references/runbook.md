@@ -1,5 +1,20 @@
 # DSH 固定 Runbook（不得跳步）
 
+## 0. 确定性编排器（2026-12-22 起，优先走这条）
+
+写回链路（dry-run → write-one → write-rest → verify → notify，含归档闭环重试）
+已收进 `query/orchestrate.py`，agent 不再逐步手敲：
+
+```powershell
+# ① 选批
+python -X utf8 D:\qcc-work\signal-automation\query\orchestrate.py start
+# （agent：浏览器采集 → merge-banner ×N → normalize）
+# ② 写回收尾（fail-fast，归档未闭环自动补 archive-plan/write/purge 后重试 notify）
+python -X utf8 D:\qcc-work\signal-automation\query\orchestrate.py finish
+```
+
+异常时编排器自动 `alert --live` 并停止。手动逐步执行仍可用下述 A–G（排障时用）。
+
 ## A. 实时选批
 
 ```powershell

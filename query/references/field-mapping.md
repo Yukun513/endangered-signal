@@ -51,3 +51,13 @@
 ## 5. preview / payload / hash
 
 `normalize` 只生成一次 `payload.json`，preview 深拷贝同一份字段，SHA-256 对 canonical JSON 计算。`dry1.json` 取首条，`dry_rest.json` 取剩余至多 19 条；二者合并后的 hash 必须等于源 payload。任何后续文件或 manifest hash 不一致都停止。
+
+## 6. 表01 分数字段的缓存纪律（2026-12-22 定版）
+
+`综合分`、`基础分`、`半衰期天` 是**上次写入时的派生值缓存**，不是实时真值：
+
+- 打分公式的真值在 weekly 层计算时确定；调参**只改 weekly 侧公式**，
+  不要求回写表01，也不得期望表01 分数随之变化。
+- 表01 分数只在批次回查写入该行时刷新；两批之间的漂移是预期行为。
+- `基础分`/`半衰期天` 是 0~14 的明文分数制，与公式里 0~1 的 base 系数**量纲不同**，
+  禁止代入公式（红线测试 `test_declared_fields_do_not_change_risk_score`）。
