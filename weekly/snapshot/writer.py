@@ -28,6 +28,12 @@ IDENTITY = "bot"
 PAGE_LIMIT = 200
 WRITE_CHUNK = 100
 
+# 临时请求体必须落在 lark-cli 能算出相对路径的位置。项目根在 D 盘，
+# 系统 temp 常在 C 盘，跨盘 os.path.relpath 会直接抛 ValueError。
+# 这里锚定到本文件所在目录（weekly/snapshot → weekly），不依赖调用时的 cwd：
+# 2026-12-22 实测，从别的目录调用 os.getcwd() 版本会崩在这一步。
+_SPOOL_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
 
 class SnapshotError(RuntimeError):
     """快照流程的可读错误，供 CLI 直接展示。"""
@@ -63,14 +69,17 @@ def _invoke_with_body(args: list[str], body: dict[str, Any]) -> dict[str, Any]:
     所以临时文件必须建在**当前盘**下（系统 temp 常在 C 盘，项目在 D 盘，
     跨盘算不出相对路径），再用相对路径引用。
     """
-    tmp = tempfile.mkdtemp(prefix=".snap-", dir=os.getcwd())
+    tmp = tempfile.mkdtemp(prefix=".snap-", dir=_SPOOL_DIR)
     try:
         path = os.path.join(tmp, "body.json")
         with open(path, "w", encoding="utf-8") as fh:
             json.dump(body, fh, ensure_ascii=False)
-        rel = "@" + os.path.relpath(path).replace(os.sep, "/")
+        # 相对路径要相对**子进程的 cwd** 来算，所以下面 subprocess 也把 cwd 钉到 _SPOOL_DIR。
+        # 只改临时目录不改 cwd 是没用的：cwd 若在别处，relpath 会算出 ../..，
+        # lark-cli 同样拒收（要求 relative path within current directory）。
+        rel = "@" + os.path.relpath(path, _SPOOL_DIR).replace(os.sep, "/")
         full = list(args) + ["--json", rel]
-        proc = subprocess.run([_lark_bin()] + full, capture_output=True)
+        proc = subprocess.run([_lark_bin()] + full, capture_output=True, cwd=_SPOOL_DIR)
         out = proc.stdout.decode("utf-8", errors="replace").strip()
         if not out:
             err = proc.stderr.decode("utf-8", errors="replace").strip()

@@ -15,7 +15,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from snapshot import core, run  # noqa: E402
+from snapshot import core, run, writer  # noqa: E402
 
 
 AS_OF = core.parse_as_of("2026-12-21")
@@ -208,6 +208,37 @@ class LineupTests(unittest.TestCase):
         marked = {r["企业名"]: r["是否进周报名单"] for r in recs}
         self.assertTrue(marked["甲"])
         self.assertFalse(marked["乙"])
+
+
+class WriterSpoolTests(unittest.TestCase):
+    """请求体落盘位置：必须与 lark-cli 的 cwd 同盘同树。
+
+    2026-12-22 踩坑：原来用 os.getcwd() 建临时目录，从别的目录调用会崩在
+    「path is on mount 'C:', start on mount 'D:'」，或被 lark-cli 以
+    「must be a relative path within the current directory」拒收。
+    """
+
+    def test_spool_dir_is_anchored_to_package_not_cwd(self):
+        from snapshot import writer
+
+        pkg_root = os.path.dirname(os.path.dirname(os.path.abspath(writer.__file__)))
+        self.assertEqual(os.path.normcase(writer._SPOOL_DIR), os.path.normcase(pkg_root))
+
+    def test_relative_body_path_stays_under_spool_dir_from_other_cwd(self):
+        """模拟从 C 盘别的目录调用：算出的相对路径不得出现 ..，也不得跨盘报错。"""
+        from snapshot import writer
+
+        original = os.getcwd()
+        other = tempfile.mkdtemp()
+        try:
+            os.chdir(other)
+            fake = os.path.join(writer._SPOOL_DIR, ".snap-test", "body.json")
+            rel = os.path.relpath(fake, writer._SPOOL_DIR)
+            self.assertFalse(rel.startswith(".."), f"相对路径跑出了项目目录：{rel}")
+            self.assertNotIn(":", rel)  # 不含盘符，lark-cli 才收
+        finally:
+            os.chdir(original)
+            shutil.rmtree(other, ignore_errors=True)
 
 
 if __name__ == "__main__":

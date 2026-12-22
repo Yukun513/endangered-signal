@@ -15,6 +15,9 @@ venv/
 .tmp/
 *.tmp
 tmpout.json
+*.bak
+backup-*/
+.backup-*/
 
 # ---- 本地凭据 / 环境变量（永不入库）----
 .credentials.yaml

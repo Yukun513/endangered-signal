@@ -1763,5 +1763,101 @@ class PiaojiaoMonthlyTests(unittest.TestCase):
         self.assertEqual(wl.short_signal_text(renamed), "票交所逾期连续两期在榜")
 
 
+class SnapshotHookTests(unittest.TestCase):
+    """周报发出后追加 04 快照：三条保障必须成立。
+
+    1. 一次性运行不写（避免同一天点两次产生两个批次）
+    2. 批次已存在不重写（幂等）
+    3. 任何故障不抛异常（周报已发出，不能被快照拖垮）
+    """
+
+    def test_adhoc_and_preview_are_skipped(self):
+        import datetime as dt
+
+        for ledger in (
+            {"report_kind": "weekly_report", "preview": True},
+            {"report_kind": "other_report"},
+            {},
+        ):
+            with self.subTest(ledger=ledger):
+                got = wl._snapshot_after_send(
+                    dt.datetime(2026, 12, 24, 16, 0), ledger, adhoc=True
+                )
+                self.assertTrue(got.get("ok"))
+                self.assertIn("skipped", got)
+
+    def test_adhoc_flag_wins_over_ledger_preview_field(self):
+        """2026-12-22 实测教训：账本里的 preview 字段不可靠。
+
+        查 9 个历史 adhoc 账本，preview 有 7 个是 None、1 个是 False、
+        只有 1 个是 True。若按 ledger["preview"] 判断，真实点「立即运行」时
+        会写出一堆同日杂批次。所以 adhoc 必须由调用点显式传入。
+        """
+        import datetime as dt
+
+        # 账本写着 preview=False（12-10 那个真实 adhoc 账本就是如此），
+        # 但调用点说是 adhoc → 必须跳过，绝不能去写表。
+        for preview in (False, None, True):
+            with self.subTest(preview=preview):
+                got = wl._snapshot_after_send(
+                    dt.datetime(2026, 12, 10, 16, 0),
+                    {"report_kind": "weekly_report", "preview": preview},
+                    adhoc=True,
+                )
+                self.assertTrue(got.get("ok"))
+                self.assertIn("skipped", got)
+
+    def test_execute_weekly_passes_adhoc_flag_to_snapshot(self):
+        """接线契约：execute_weekly 必须把 adhoc 传给快照，不能只传账本。"""
+        import inspect
+
+        src = inspect.getsource(wl.execute_weekly)
+        self.assertIn("_snapshot_after_send(as_of, ledger, adhoc=adhoc)", src)
+
+    def test_existing_batch_is_not_rewritten(self):
+        """批次 20261221 已写过：应跳过而不是重建。"""
+        import datetime as dt
+
+        ledger = {"report_kind": "weekly_report", "issue_date": "2026-12-21", "list_keys": ["甲"]}
+        got = wl._snapshot_after_send(dt.datetime(2026, 12, 21, 16, 0), ledger, adhoc=False)
+        self.assertTrue(got.get("ok"))
+        self.assertEqual(got.get("batch"), "20261221")
+        self.assertIn("已存在", got.get("skipped", ""))
+
+    def test_failure_never_raises(self):
+        """模拟读表故障：必须返回 ok=False，而不是把异常抛给周报。"""
+        import datetime as dt
+
+        from snapshot import writer
+
+        original = writer.fetch_all
+        def boom(*args, **kwargs):
+            raise RuntimeError("模拟网络故障")
+
+        writer.fetch_all = boom
+        try:
+            got = wl._snapshot_after_send(
+                dt.datetime(2026, 12, 24, 16, 0),
+                {"report_kind": "weekly_report", "issue_date": "2026-12-24", "list_keys": []},
+                adhoc=False,
+            )
+        finally:
+            writer.fetch_all = original
+        self.assertFalse(got.get("ok"))
+        self.assertIn("模拟网络故障", got.get("error", ""))
+
+    def test_lineup_taken_from_ledger(self):
+        names, issue = wl._lineup_from_ledger(
+            {"issue_date": "2026-12-17", "list_keys": ["甲", "乙", " 丙 "]}
+        )
+        self.assertEqual(issue, "2026-12-17")
+        self.assertEqual(names, {"甲", "乙", "丙"})
+
+    def test_lineup_handles_missing_keys(self):
+        names, issue = wl._lineup_from_ledger({})
+        self.assertEqual(names, set())
+        self.assertIsNone(issue)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

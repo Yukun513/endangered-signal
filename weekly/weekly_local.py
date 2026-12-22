@@ -3177,6 +3177,70 @@ def _message_id(payload: dict[str, Any]) -> str:
     return str(message_id)
 
 
+def _snapshot_after_send(
+    as_of: datetime, ledger: dict[str, Any], *, adhoc: bool
+) -> dict[str, Any]:
+    """周报发完后追加一期 04 分数快照。
+
+    2026-12-22 定版：01→04 此前没有任何自动触发，04 表建好却永远只有一期，
+    回测永远凑不够 4~8 期。这里在 dm_sent 之后追加一次快照。
+
+    绝不能影响周报本身：
+    - 失败只记录、不抛错，周报已经发出去了，不能因为快照失败让整个流程看起来失败。
+    - 一次性运行（adhoc）不写快照，避免同一天点两次「立即运行」产生两个批次。
+      与 last_sent.json 只有周四 16:00 才推进基线的口径一致。
+
+    adhoc 由调用点显式传入，**不读 ledger["preview"]**：核查 9 个历史 adhoc 账本，
+    preview 有 7 个是 None、1 个是 False，只有 1 个是 True。靠账本字段判断，
+    真实点「立即运行」时会写出一堆同日的杂批次。调用点本来就握着 adhoc 布尔值，
+    那个才是准的。
+    """
+    if adhoc or ledger.get("report_kind") != "weekly_report":
+        return {"ok": True, "skipped": "非计划任务周报，不写快照"}
+    try:
+        # snapshot 是 weekly 的子包，但本函数可能被别处的调度直接调用，
+        # 不能假设 cwd/脚本目录已经在 sys.path 里，这里显式补一次。
+        if str(BASE_DIR) not in sys.path:
+            sys.path.insert(0, str(BASE_DIR))
+        from snapshot import core as snap_core, writer as snap_writer
+
+        batch = snap_core.snapshot_batch_id(as_of)
+        if batch in snap_writer.existing_batches():
+            return {"ok": True, "skipped": f"批次 {batch} 已存在", "batch": batch}
+        rows = snap_writer.fetch_all("tblKTZrkVd89qgd6")
+        if not rows:
+            return {"ok": False, "error": "01 表为空"}
+        lineup, issue = _lineup_from_ledger(ledger)
+        scored = snap_core.rank_all([snap_core.score_one(r, as_of) for r in rows])
+        records = (
+            snap_core.build_detail_records(
+                scored, batch=batch, as_of=as_of, lineup_names=lineup
+            )
+            + [snap_core.build_summary_record(scored, batch=batch, as_of=as_of)]
+        )
+        gap = snap_core.build_gap_record(scored, batch=batch, as_of=as_of)
+        if gap:
+            records.append(gap)
+        snap_core.validate_records(records)
+        created = snap_writer.create_records(records, live=True)
+        return {
+            "ok": True,
+            "batch": batch,
+            "written": len(created),
+            "lineup_from": issue,
+            "lineup_size": len(lineup),
+        }
+    except Exception as exc:  # 快照是附加动作，任何异常都不得拖垮周报
+        return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
+
+
+def _lineup_from_ledger(ledger: dict[str, Any]) -> tuple[set[str], str | None]:
+    """本期上榜名单直接取当次账本，比读目录里「最新一期」更准。"""
+    keys = ledger.get("list_keys") or []
+    names = {str(k).strip() for k in keys if str(k).strip()}
+    return names, str(ledger.get("issue_date") or "") or None
+
+
 def _send_dm(
     cfg: Config,
     message: str,
@@ -3425,6 +3489,14 @@ def execute_weekly(
         # 周历史只做留档（按最后一次发送覆盖当周），一次性运行不写，避免占用当周。
         if ledger.get("report_kind") == "weekly_report" and not adhoc:
             _commit_week_histories(cfg, week, ledger)
+        # 2026-12-22：周报发出后追加 04 分数快照。失败不影响本函数结果，
+        # 只在返回值里如实回报，供调用方和调度方看到。
+        snapshot_result = _snapshot_after_send(as_of, ledger, adhoc=adhoc)
+        if not snapshot_result.get("ok", True):
+            print(
+                f"[snapshot] 快照写入失败（周报已发出，不受影响）：{snapshot_result.get('error')}",
+                file=sys.stderr,
+            )
         # 2026-12-10 教训：adhoc 与计划任务会各发一条。当天 15:50 手动出稿、16:00 计划任务
         # 又自己跑了一次，结果两份文档、两条私聊、一周名单推了两轮。这里不拦（重发是正当需求），
         # 但把「计划任务随后还会再发一份」这件事显式回报给调用方，别让模型以为已经收工。
@@ -3437,6 +3509,7 @@ def execute_weekly(
             "document_url": ledger["document_url"],
             "message_id": message_id,
             "schedule_pending": pending,
+            "snapshot": snapshot_result,
             **(
                 {
                     "schedule_note": (
