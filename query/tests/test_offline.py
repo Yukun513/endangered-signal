@@ -91,6 +91,9 @@ from spool.lark_cli import (  # noqa: E402
 
 
 def load(path: Path):
+    if not path.exists():
+        # 公开版不含真实企业数据 fixtures；私有分支补齐后自动恢复
+        raise unittest.SkipTest(f"真实数据 fixtures 不在公开版：{path}")
     return json.loads(path.read_text(encoding="utf-8"))
 
 
@@ -602,7 +605,8 @@ class ExecutorTests(OfflineCase):
         self.assertTrue(notified["sent"])
         self.assertEqual(len(fake.messages), 1)
         message = fake.messages[0]
-        self.assertEqual(message[message.index("--user-id") + 1], "ou_7ab581ba002c795220978c2b5e37f5c1")
+        from spool import core as _core
+        self.assertEqual(message[message.index("--user-id") + 1], _core.USER_ID)
         self.assertNotIn("--chat-id", message)
         self.assertNotIn("--as=user", message)
 

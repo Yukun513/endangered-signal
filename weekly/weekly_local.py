@@ -14,6 +14,7 @@ import json
 import math
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -29,12 +30,20 @@ from xml.sax.saxutils import escape, quoteattr
 
 # ───────────────────────────── 集中配置 ─────────────────────────────
 
+try:
+    from runtime import runtime_config  # 仓库公开后 token 走 state/runtime.json
+except ImportError:  # 允许包内相对导入
+    from .runtime import runtime_config  # type: ignore
+
+_RT = runtime_config()
+
 BASE_DIR = Path(__file__).resolve().parent
-LARK_CLI = r"C:\Users\ljadmin\AppData\Roaming\npm\lark-cli.cmd"
+_LARK_DEFAULT = shutil.which("lark-cli.cmd") or shutil.which("lark-cli") or "lark-cli"
+LARK_CLI = _RT.get("lark_cli_cmd") or _LARK_DEFAULT
 PROFILE = "claude-app"
-BASE_TOKEN = "NtirbnCCTamOyusWDUJcfR3cnVc"
-TABLE_ID = "tblKTZrkVd89qgd6"
-OPEN_ID = "ou_7ab581ba002c795220978c2b5e37f5c1"
+BASE_TOKEN = _RT["base_token"]
+TABLE_ID = _RT["tbl_pool"]
+OPEN_ID = _RT["notify_user_id"]
 STATE_DIR = BASE_DIR / "state"
 LIST_HISTORY_FILE = "list_history.json"
 EVIDENCE_HISTORY_FILE = "evidence_history.json"
@@ -122,7 +131,7 @@ SCHEDULE_HOUR = 16
 SCHEDULE_MINUTE = 0
 SCHEDULE_TOLERANCE_MIN = 30
 BASE_URL = (
-    f"https://vzyjg03bu3.feishu.cn/base/{BASE_TOKEN}?table={TABLE_ID}"
+    f"https://{_RT['tenant_domain']}/base/{BASE_TOKEN}?table={TABLE_ID}"
 )
 TZ_NAME = "Asia/Shanghai"
 TZ = timezone(timedelta(hours=8), name=TZ_NAME)
@@ -290,7 +299,7 @@ class Report:
     # 2026-12-08 新增：名单里此前做过项目的企业（台账登记过、云文档里有旧卷）。
     # 只作为附录提示「不是新客户」，不代表旧项目的债权状态今天仍然成立。
     prior_projects: list[dict[str, Any]] = field(default_factory=list)
-    # 2026-12-10 新增：名单里的房企要回答「他爹是谁」「开发过什么」（余总 12-09 要求）。
+    # 2026-12-10 新增：名单里的房企要回答「他爹是谁」「开发过什么」（业务负责人 12-09 要求）。
     # 事实来自企查查实控人/股东/国有土地受让，预先核对进 state/realestate_facts.json。
     realestate: list[dict[str, Any]] = field(default_factory=list)
     xml: str = ""
@@ -1922,7 +1931,7 @@ def build_report(
     # 但不让新面孔把它们整批挤出去。混排过一次，7 行在跟直接变成 0 行——
     # 那不是「换尾巴」，是把名单推倒重来，用户跟了几期的线索就全断了。
     picked = incumbents[:keep_slots] + newcomers[:NEW_FACE_SLOTS]
-    # 2026-12-09 余总补充：3 家新企业是下限，另外还有一个「分高的位」——排在后面但分更高的
+    # 2026-12-09 业务负责人补充：3 家新企业是下限，另外还有一个「分高的位」——排在后面但分更高的
     # 新面孔可以直接顶掉本期分数最低的那一行在跟。原话是「他有一个是他本来就是分高的加上来的
     # ……这期应该是 4 个」，即名单可能变成「6 行在跟 ＋ 4 行新面孔」。
     # 只顶一行、且必须严格高于被顶行；在跟行本来就凑不满 keep_slots 时不动手
@@ -2267,7 +2276,7 @@ def _table_name_xml(candidate: dict[str, Any]) -> str:
 
 
 def _prior_xml(report: Report) -> list[str]:
-    """存量接洽主体再度出险——放在正文最前面（余总 2026-12-09 要求）。
+    """存量接洽主体再度出险——放在正文最前面（业务负责人 2026-12-09 要求）。
 
     原话：「曾经我谈过的某一个项目，它有可能要破产了……意味着我们有机会去介入了，
     就重新把这个事情又捡起来了」「不要列在附录里边，要放在这里面，把它提到前面去」。
@@ -2317,7 +2326,7 @@ def _equity_lines(report: Report, candidate: dict[str, Any]) -> list[str]:
 
     数据来自企查查实控人/股东/国有土地受让，核对后存在 state/realestate_facts.json。
 
-    2026-12-10 用户定版：不再单列一节、也不用余总的口语标题，直接并进每家的详情里。
+    2026-12-10 用户定版：不再单列一节、也不用业务负责人的口语标题，直接并进每家的详情里。
     2026-12-14 用户定版：查到什么写什么——系属那部分没有就不出「股权」行，
     项目那部分没有就不出「开发项目」行，两样都没有这条详情干脆不出现。
     """
@@ -2380,7 +2389,7 @@ def render_xml(report: Report) -> str:
     parts: list[str] = [
         f"<title>濒危企业信号周报 W{report.week}（{report.issue_date}）</title>",
         (
-            f"<p>起草：牛宇坤（AI 协助）｜数据截至 {report.data_date}{check_note}｜"
+            f"<p>起草：项目维护者（AI 协助）｜数据截至 {report.data_date}{check_note}｜"
             "全部明细见附录B 信号池 Base</p>"
         ),
         (
@@ -2548,7 +2557,7 @@ def render_xml(report: Report) -> str:
                 f"<li seq=\"auto\">{x('、'.join(report.override_groups))}引用 2026-11-18 人工快照，非实时事实，使用前必须复核。</li>",
             )
         )
-    # 2026-12-09 余总要求：以前接触过、现在又出险的企业提到正文靠前（2026-12-10 起附录那节已删）。
+    # 2026-12-09 业务负责人要求：以前接触过、现在又出险的企业提到正文靠前（2026-12-10 起附录那节已删）。
     parts.extend(_prior_xml(report))
     parts.extend(["<h2>本周结论</h2>", "<ol>"])
     for key, html in conclusions:
@@ -2725,7 +2734,7 @@ def render_xml(report: Report) -> str:
                 "按同一套排序从候补里取头部）。目的是不让名单一周一周复读同一批：每期至少有 "
                 f"{NEW_FACE_SLOTS} 行是新出现的，换出去的行在本期「名单变动」里照常报移出。"
                 "另有<b>一个高分补位</b>：候补里排在后面但本期总分严格高于最弱一行在跟的新面孔，"
-                "可以顶掉那一行——此时名单变成本期 6 行在跟 ＋ 4 行新面孔（余总 12-09 原话「这期应该是 4 个」）。"
+                "可以顶掉那一行——此时名单变成本期 6 行在跟 ＋ 4 行新面孔（业务负责人 12-09 原话「这期应该是 4 个」）。"
                 "只顶一行，新面孔不整批替换在跟行，既有在跟行的排序与判断不动。</p>"
                 f"<p><b>集团行与公司行配比</b>（2026-12-07 定版）：集团行至多 {GROUP_ROW_CAP} 行，"
                 f"其余 {MAX_ROWS - GROUP_ROW_CAP} 行留给单家主体。集团行是聚合信号，一行代表 20–30 家成员，"
@@ -3443,7 +3452,7 @@ def _snapshot_after_send(
         batch = snap_core.snapshot_batch_id(as_of)
         if batch in snap_writer.existing_batches():
             return {"ok": True, "skipped": f"批次 {batch} 已存在", "batch": batch}
-        rows = snap_writer.fetch_all("tblKTZrkVd89qgd6")
+        rows = snap_writer.fetch_all(TABLE_ID)
         if not rows:
             return {"ok": False, "error": "01 表为空"}
         lineup, issue = _lineup_from_ledger(ledger)

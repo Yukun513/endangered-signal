@@ -15,15 +15,18 @@ import math
 import re
 from typing import Any, Iterable, Optional
 
-BASE_TOKEN = "NtirbnCCTamOyusWDUJcfR3cnVc"
-TABLE_ID = "tblKTZrkVd89qgd6"
-USER_ID = "ou_7ab581ba002c795220978c2b5e37f5c1"
-BASE_URL = f"https://vzyjg03bu3.feishu.cn/base/{BASE_TOKEN}?table={TABLE_ID}"
+from .runtime import runtime_config
+
+_RT = runtime_config()
+BASE_TOKEN = _RT["base_token"]
+TABLE_ID = _RT["tbl_pool"]
+USER_ID = _RT["notify_user_id"]
+BASE_URL = f"https://{_RT['tenant_domain']}/base/{BASE_TOKEN}?table={TABLE_ID}"
 BATCH_LIMIT = 20
 
 # 03·归档（已出池）。2026-12-21 用户定版：查数过程中查出注销/吊销，主体资格已灭失、
 # 窗口关闭不再深查，就从 01 主表移出并归档到本表；01 只留仍在窗口期内可触达的企业。
-ARCHIVE_TABLE_ID = "tbltXYdQ49SfXzb3"
+ARCHIVE_TABLE_ID = "__TABLE_ARCHIVE_REMOVED__"
 ARCHIVE_REASONS = ("注销", "吊销", "已破产", "其他")
 # 只有这两种"主体资格灭失"自动出池；「已破产」由人工按需填写（02 台账口径已取消搬运）。
 OUT_POOL_STATUSES = ("注销", "吊销")

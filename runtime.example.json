@@ -1,0 +1,11 @@
+{
+  "tenant_domain": "你的租户.feishu.cn",
+  "base_token": "飞书多维表格 Base 的 app_token",
+  "tbl_pool": "表01·信号池 table_id",
+  "tbl_archive": "表03·已出池 table_id",
+  "tbl_snapshot": "表04·分数快照 table_id",
+  "notify_user_id": "接收周报/告警私聊的飞书 open_id",
+  "lark_cli_cmd": "lark-cli 可执行文件路径（可选，默认从 PATH 解析）",
+  "ledger_sheet_token": "项目信息台账 sheet 的 spreadsheet token（可选，project_index.py 用）",
+  "project_folder_root": "【1、项目信息】根文件夹 token（可选）"
+}

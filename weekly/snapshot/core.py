@@ -32,9 +32,14 @@ try:
 except ImportError:  # 允许单文件直接运行
     from scoring import opp_score, risk_score, total_score  # type: ignore
 
+try:
+    from ..runtime import runtime_config
+except ImportError:  # 兼容 sys.path 注入式导入（snapshot 当顶层包）
+    from runtime import runtime_config  # type: ignore
+
 CST = dt.timezone(dt.timedelta(hours=8))
 
-TABLE_04 = "tbl2939jyrPCQAuH"
+TABLE_04 = runtime_config()["tbl_snapshot"]
 RECORD_TYPES = ("明细", "摘要", "缺口")
 
 # 只写这些字段，且类型与 04 表实时 schema 一一对应。

@@ -16,6 +16,9 @@ from typing import Any, Callable, Optional, Sequence
 
 PROFILE = "claude-app"
 IDENTITY = "bot"
+from .runtime import runtime_config
+
+_RT = runtime_config()
 BASE_READS = {
     ("base", "+record-list"),
     ("base", "+field-list"),
@@ -33,9 +36,18 @@ HIGH_RISK_WRITES = {
     ("base", "+record-delete"),
 }
 NATIVE_RECORDS_PATH = (
-    "/open-apis/bitable/v1/apps/NtirbnCCTamOyusWDUJcfR3cnVc"
-    "/tables/tblKTZrkVd89qgd6/records"
+    f"/open-apis/bitable/v1/apps/{_RT['base_token']}"
+    f"/tables/{_RT['tbl_pool']}/records"
 )
+
+
+def _require_real_config() -> None:
+    """占位配置（state/runtime.json 缺失）时拒绝任何真实调用，fail-closed。"""
+    if any(v == "__RUNTIME_CONFIG_MISSING__" for v in _RT.values()):
+        raise SafetyError(
+            "state/runtime.json 未配置：本仓库不含真实 token。"
+            "复制 runtime.example.json 为 state/runtime.json 并填入你的 Base 信息。"
+        )
 
 
 def is_native_record_read(args: Sequence[str]) -> bool:
@@ -172,6 +184,8 @@ def run_lark(
     cwd: Optional[Path] = None,
 ) -> dict[str, Any]:
     """Execute one allowed command and require exit 0 plus ``ok is True``."""
+    if runner is None:
+        _require_real_config()
     actual_executable = executable
     if runner is None and actual_executable is None:
         actual_executable = default_executable()

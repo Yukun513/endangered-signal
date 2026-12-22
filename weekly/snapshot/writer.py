@@ -21,8 +21,14 @@ from typing import Any, Optional
 
 from .core import TABLE_04, column_rows, validate_records
 
-BASE_TOKEN = "NtirbnCCTamOyusWDUJcfR3cnVc"
-DEFAULT_LARK = r"C:\Users\ljadmin\AppData\Roaming\npm\lark-cli.cmd"
+try:
+    from ..runtime import runtime_config
+except ImportError:  # 兼容 sys.path 注入式导入（snapshot 当顶层包）
+    from runtime import runtime_config  # type: ignore
+
+_RT = runtime_config()
+BASE_TOKEN = _RT["base_token"]
+DEFAULT_LARK = _RT.get("lark_cli_cmd") or shutil.which("lark-cli.cmd") or shutil.which("lark-cli") or "lark-cli"
 PROFILE = "claude-app"
 IDENTITY = "bot"
 PAGE_LIMIT = 200

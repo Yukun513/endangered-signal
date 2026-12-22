@@ -21,7 +21,12 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from snapshot import core, writer  # noqa: E402
 
-TABLE_01 = "tblKTZrkVd89qgd6"
+try:
+    from runtime import runtime_config  # noqa: E402
+except ImportError:  # pragma: no cover
+    from ..runtime import runtime_config  # type: ignore
+
+TABLE_01 = runtime_config()["tbl_pool"]
 
 
 def load_from_dump(path: str) -> list[dict]:

@@ -184,7 +184,7 @@ class WeeklyLocalTests(unittest.TestCase):
 
     def test_realestate_details_fold_into_company_sections(self):
         """2026-12-10 定版：集团归属／直接股东／实际控制人／开发项目并进「名单详情」，
-        不再单列正文一节，也不出现余总的口语标题。"""
+        不再单列正文一节，也不出现业务负责人的口语标题。"""
         report = wl.finalize_report(wl.build_report(fixture_records(), AS_OF))
         self.assertTrue(report.candidates)
         candidate = report.candidates[0]
@@ -217,13 +217,17 @@ class WeeklyLocalTests(unittest.TestCase):
         self.assertNotIn("他爹", xml)
 
     def test_reference_revision37_structure_contract(self):
-        """2026-12-09 余总改版后的正文骨架（老样板 revision 37 只比对开头）。
+        """2026-12-09 业务负责人改版后的正文骨架（老样板 revision 37 只比对开头）。
 
         改版把 🔁「以前接触过、现在又出险的」提到「本周结论」之前；
         2026-12-10 又把房企的集团归属／开发项目并进「名单详情」，正文不再单列一节，
         所以正文序列又回到 revision 37 的形状（多出的是 🔁，只在有旧卷时出现）。
         """
-        reference_doc = json.loads((ROOT / "fixtures" / "reference_weekly.json").read_text(encoding="utf-8"))
+        reference_path = ROOT / "fixtures" / "reference_weekly.json"
+        if not reference_path.exists():
+            # 公开版不含真实周报样板；私有分支补齐后自动恢复
+            raise unittest.SkipTest("真实周报样板不在公开版")
+        reference_doc = json.loads(reference_path.read_text(encoding="utf-8"))
         self.assertEqual(reference_doc["data"]["document"]["revision_id"], 37)
         reference = wl.ET.fromstring("<root>" + reference_doc["data"]["document"]["content"] + "</root>")
         report = wl.finalize_report(wl.build_report(fixture_records(), AS_OF))
@@ -263,7 +267,7 @@ class WeeklyLocalTests(unittest.TestCase):
             self.assertEqual(heading.get("folded"), "true")
         self.assertIsNotNone(seen["👀"].find("ul"))
         self.assertEqual(len(seen["📊"].findall("p/b")), 5)
-        # 余总 12-09：以前接触过的企业又出险「不要列在附录里边，要放在这里面，把它提到前面去」
+        # 业务负责人 12-09：以前接触过的企业又出险「不要列在附录里边，要放在这里面，把它提到前面去」
         prior_index = {
             "projects": [
                 {
@@ -729,9 +733,11 @@ class WeeklyLocalTests(unittest.TestCase):
                     pass
 
     def test_existing_380_row_snapshots_are_supported(self):
-        records = wl.load_fixture(
-            [ROOT / "fixtures" / "legacy_full_p1.json", ROOT / "fixtures" / "legacy_full_p2.json"]
-        )
+        paths = [ROOT / "fixtures" / "legacy_full_p1.json", ROOT / "fixtures" / "legacy_full_p2.json"]
+        if not all(p.exists() for p in paths):
+            # 公开版不含真实企业数据快照；私有分支补齐后自动恢复
+            raise unittest.SkipTest("真实数据快照不在公开版")
+        records = wl.load_fixture(paths)
         self.assertEqual(len(records), 380)
         self.assertIn("债务人", records[0])
         self.assertIn("查核日期", records[0])
@@ -892,9 +898,11 @@ class ListRotationTests(unittest.TestCase):
     """2026-12-07 定版：名单 10 行 = 在跟行 + 每期至少 3 行新面孔，不允许一周一周复读。"""
 
     def _legacy_records(self):
-        return wl.load_fixture(
-            [ROOT / "fixtures" / "legacy_full_p1.json", ROOT / "fixtures" / "legacy_full_p2.json"]
-        )
+        paths = [ROOT / "fixtures" / "legacy_full_p1.json", ROOT / "fixtures" / "legacy_full_p2.json"]
+        if not all(p.exists() for p in paths):
+            # 公开版不含真实企业数据快照；私有分支补齐后自动恢复
+            raise unittest.SkipTest("真实数据快照不在公开版")
+        return wl.load_fixture(paths)
 
     def _two_weeks(self):
         records = self._legacy_records()
@@ -1341,7 +1349,7 @@ class DebtColumnTests(unittest.TestCase):
     def test_debt_ignores_last_paragraph_that_lacks_labels(self):
         """最后一段只写了资产复核结论，也不能把负债列变成「标签待复核」（富力原样）。"""
         rec = self._record(
-            "广州富力地产（重庆）有限公司",
+            "广州直接以虚构名「富力地产」指代（重庆）有限公司",
             司法标签="执x14；终x68；失x26；限x142",
             跟进记录="11-24查核(本地CC)：四标签执14/终68/失26/限142"
             "｜11-24复核(服务器CC)：预估值≥1000亿为企查查免费页面口径（疑关联方资产混入）",
@@ -1382,7 +1390,7 @@ class PriorProjectTests(unittest.TestCase):
                 "city": "成都",
                 "region": "龙泉驿",
                 "folder_label": "[朗基]成都龙泉-331亩（樊羽）",
-                "folder_url": "https://vzyjg03bu3.feishu.cn/drive/folder/LANGJI1",
+                "folder_url": "https://tenant.example.feishu.cn/drive/folder/LANGJI1",
                 "sheet": "24年前备查基础信息表",
                 "row": 12,
             },
@@ -1400,7 +1408,7 @@ class PriorProjectTests(unittest.TestCase):
                 "city": "巴中",
                 "region": "巴州区",
                 "folder_label": "巴中置信",
-                "folder_url": "https://vzyjg03bu3.feishu.cn/drive/folder/BAZHONG1",
+                "folder_url": "https://tenant.example.feishu.cn/drive/folder/BAZHONG1",
                 "sheet": "新基表",
                 "row": 90,
             },
@@ -1409,7 +1417,7 @@ class PriorProjectTests(unittest.TestCase):
                 "city": "宜宾",
                 "region": "翠屏",
                 "folder_label": "[金科]宜宾翠屏-金科城",
-                "folder_url": "https://vzyjg03bu3.feishu.cn/drive/folder/JINKE1",
+                "folder_url": "https://tenant.example.feishu.cn/drive/folder/JINKE1",
                 "sheet": "新基表",
                 "row": 7,
             },
@@ -1419,7 +1427,7 @@ class PriorProjectTests(unittest.TestCase):
                 "city": "成都",
                 "region": "彭州",
                 "folder_label": "成都彭州-万达广场[中行不良]",
-                "folder_url": "https://vzyjg03bu3.feishu.cn/drive/folder/WANDA_PENGZHOU",
+                "folder_url": "https://tenant.example.feishu.cn/drive/folder/WANDA_PENGZHOU",
                 "sheet": "新基表",
                 "row": 210,
             },
@@ -1428,14 +1436,14 @@ class PriorProjectTests(unittest.TestCase):
             {
                 "name": "成都武侯-科华路58号资产（吴妍）",
                 "path": "【1、项目信息】/0、【2025年前】/成都武侯-科华路58号资产（吴妍）",
-                "url": "https://vzyjg03bu3.feishu.cn/drive/folder/KEHUA1",
+                "url": "https://tenant.example.feishu.cn/drive/folder/KEHUA1",
                 "depth": 2,
             },
             {
                 # 一个文件夹同时覆盖彭州和青白江两处万达广场，只有青白江那家能挂上
                 "name": "成都彭州+青白江万达广场[中行不良]",
                 "path": "【1、项目信息】/0、【2025年前】/成都彭州+青白江万达广场[中行不良]",
-                "url": "https://vzyjg03bu3.feishu.cn/drive/folder/WANDA_PZQBJ",
+                "url": "https://tenant.example.feishu.cn/drive/folder/WANDA_PZQBJ",
                 "depth": 2,
             },
         ],
@@ -1491,7 +1499,7 @@ class PriorProjectTests(unittest.TestCase):
         self.assertTrue(any("科华路58号" in label for label in labels))
 
     def test_unrelated_company_matches_nothing(self):
-        self.assertTrue(self._match("重庆港雅置业有限公司").is_empty())
+        self.assertTrue(self._match("重庆直接以虚构名「港雅置业」指代有限公司").is_empty())
 
     def test_prior_contacts_render_links_in_body_and_appendix_j_is_gone(self):
         """旧卷链接进正文那节；2026-12-10 用户要求「附录J可以去掉了」，附录不再重复。"""
@@ -1856,6 +1864,10 @@ class SnapshotHookTests(unittest.TestCase):
         """批次 20261221 已写过：应跳过而不是重建。"""
         import datetime as dt
 
+        from snapshot import writer as _snap_writer
+        if _snap_writer.BASE_TOKEN == "__RUNTIME_CONFIG_MISSING__":
+            # 公开版无真实 Base 配置；此用例的幂等判定依赖实时表04，联网场景下才可跑
+            raise unittest.SkipTest("需要真实 Base 配置（依赖实时表04 批次）")
         ledger = {"report_kind": "weekly_report", "issue_date": "2026-12-21", "list_keys": ["甲"]}
         got = wl._snapshot_after_send(dt.datetime(2026, 12, 21, 16, 0), ledger, adhoc=False)
         self.assertTrue(got.get("ok"))

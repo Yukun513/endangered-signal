@@ -11,7 +11,7 @@
 用法：
   python -X utf8 weekly/project_index.py --refresh        # 重建 state/project_index.json
   python -X utf8 weekly/project_index.py --status         # 只打印当前缓存摘要
-  python -X utf8 weekly/project_index.py --refresh --print-matches 四川天益国际大厦开发有限公司
+  python -X utf8 weekly/project_index.py --refresh --print-matches 四川直接以虚构名「天益国际」指代大厦开发有限公司
 
 写盘目标：weekly/state/project_index.json
 """
@@ -21,6 +21,7 @@ import argparse
 import json
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tempfile
@@ -32,11 +33,17 @@ BASE_DIR = Path(__file__).resolve().parent
 STATE_DIR = BASE_DIR / "state"
 INDEX_PATH = STATE_DIR / "project_index.json"
 
-LARK_CLI = r"C:\Users\ljadmin\AppData\Roaming\npm\lark-cli.cmd"
+try:
+    from runtime import runtime_config
+except ImportError:  # 兼容包导入
+    from .runtime import runtime_config  # type: ignore
+
+_RT = runtime_config()
+LARK_CLI = _RT.get("lark_cli_cmd") or shutil.which("lark-cli.cmd") or shutil.which("lark-cli") or "lark-cli"
 PROFILE = "claude-app"
-SPREADSHEET_TOKEN = "DfPVsvceIhhD0xt8e11cHXBtnwd"
-FOLDER_ROOT = "R8lsfuiz2leylZdD7K8cku5Nngg"  # 【1、项目信息】
-DRIVE_PREFIX = "https://vzyjg03bu3.feishu.cn/drive/folder/"
+SPREADSHEET_TOKEN = _RT.get("ledger_sheet_token", "")
+FOLDER_ROOT = _RT.get("project_folder_root", "")  # 【1、项目信息】
+DRIVE_PREFIX = f"https://{_RT['tenant_domain']}/drive/folder/"
 
 # 台账 sheet：只扫这两张有人维护的（原始总表无文件夹列，项目统计/人效是衍生表）
 SHEETS: list[dict[str, Any]] = [
