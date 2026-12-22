@@ -256,25 +256,96 @@ CROSS_SRC_BANKRUPT = "破产网"
 CROSS_HALFLIFE = 180
 CROSS_HALFLIFE_MIN_SOURCES = 2
 
+# ============================================================
+# 二·六·一、欠税源（2026-12-22 接入）
+# ============================================================
+# 数据来源：企查查 companyDetail.CountInfo.QSGGCount，抓取脚本
+#   query/qcc_batch3_v2.js 的 `qian` 字段。**这条路本来就在跑**，
+#   只是 spool/core.py 组装 meta.risk 时把 qian 丢了（已修）。
+#   所以欠税不是「新增爬取源」，是「把已经在手上、被丢掉的数据接回来」。
+#   不需要碰税务机关官网——重庆市局/区县局是瑞数 WAF（伪造 202），
+#   四川省局走电子税务局 JS 单页，信用中国 412，都抓不动也不该抓。
+#
+# 术语：欠税公告由税务机关按月发布，公告数 = 历史上累计被公告的期数，
+#   不是欠税金额。条数多通常意味着长期欠缴，但也可能是历史遗留已结清，
+#   所以**只作证据强度用，不当金额用**。
+#
+# 为什么只作「交叉源」而不动风险分公式：
+#   风险分的司法项（执/终/失/限）已经把「已有司法恶化」price 进去了。
+#   再给欠税单独加一项，等于对同一件事重复计分，而且会整体重新定价，
+#   历史分数不可比。走交叉命中则是「同一个结论多了第二个独立来源」，
+#   落地方式是延长半衰期 + 排序加成——这正是 12-22 定下的既有设计。
+
+TAX_FIELD = "欠税公告数"
+
+# 自动推导交叉源时，「票交所」由信号源识别，「欠税」由欠税公告数识别。
+# 司法/破产不进自动推导：它们已经在风险公式的 js 项里计过，
+# 再当交叉源会让「有一项司法记录」凭空变成两源命中，属重复计分。
+AUTO_SRC_RULES = (
+    (CROSS_SRC_PIAOJIAO, ("票交所",)),
+    (CROSS_SRC_TAX, ("欠税",)),
+)
+
+
+def tax_notices(row):
+    """欠税公告条数。三态语义与司法一致：None=未查 / 0=查过无欠税 / >0=有欠税。
+
+    容忍三种落库形态：数值字段、列表包裹、以及串在「司法标签」里写成「欠x12」。
+    最后一种是为了在「欠税公告数」字段尚未建好时也能工作（迁移期）。
+    注意 0 是有效值，判空不能用 `if not v`。
+    """
+    v = _num(row, TAX_FIELD)
+    if v is not None:
+        return int(v)
+    m = re.search(r"欠x(\d+)", str(row.get("司法标签") or ""))
+    if m:
+        return int(m.group(1))
+    return None
+
+
+def has_tax(row):
+    """是否有欠税证据（查过且条数 > 0）。"""
+    n = tax_notices(row)
+    return n is not None and n > 0
+
+
+def derived_cross_sources(row):
+    """从原始字段自动推导出的交叉源集合。
+
+    用途：不必依赖人工填「交叉验证源」。采集端只要把信号源和欠税公告数写对，
+    交叉命中就自动成立，避免字段漏填导致提分静默失效。
+    """
+    out = set()
+    src_text = str(row.get("信号源") or "") + " " + str(row.get("信号明细") or "")
+    for marker, keywords in AUTO_SRC_RULES:
+        if marker == CROSS_SRC_TAX:
+            if has_tax(row):
+                out.add(marker)
+        elif any(k in src_text for k in keywords):
+            out.add(marker)
+    return out
+
 
 def cross_sources(row):
     """读「交叉验证源」字段，返回去重后的源标识集合。
 
     容忍多选字段的两种返回形态：列表 / 逗号或顿号分隔的字符串。
     空值返回空集合（不是 None）——没有交叉命中是正常的，不需要区分「没填」。
+    与 derived_cross_sources 取并集：字段是人工声明，推导是数据事实，
+    两者都不该被对方覆盖。
     """
     v = row.get(CROSS_SOURCE_FIELD)
-    if v is None:
-        return set()
-    if isinstance(v, list):
-        items = v
-    else:
-        items = re.split(r"[,，、;；\s]+", str(v))
     out = set()
-    for it in items:
-        t = str(it).strip()
-        if t:
-            out.add(t)
+    if v is not None:
+        if isinstance(v, list):
+            items = v
+        else:
+            items = re.split(r"[,，、;；\s]+", str(v))
+        for it in items:
+            t = str(it).strip()
+            if t:
+                out.add(t)
+    out |= derived_cross_sources(row)
     return out
 
 

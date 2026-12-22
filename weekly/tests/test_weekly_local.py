@@ -2098,5 +2098,94 @@ class CrossValidationTests(unittest.TestCase):
         )
 
 
+class TaxSourceTests(unittest.TestCase):
+    """欠税源（2026-12-22 接入）。
+
+    数据来自企查查 QSGGCount，抓取脚本早就在抓，只是 spool 层丢弃了 qian。
+    这一组测试锁住三件事：三态语义、自动推导交叉源、不重复计分。
+    """
+
+    def setUp(self):
+        sys.path.insert(0, str(ROOT))
+        from snapshot import scoring
+        self.sc = scoring
+
+    def test_tax_three_states_not_merged(self):
+        """None=未查 / 0=查过无欠税 / >0=有欠税。三者绝不能合并。"""
+        sc = self.sc
+        self.assertIsNone(sc.tax_notices({}))
+        self.assertEqual(sc.tax_notices({"欠税公告数": 0}), 0)
+        self.assertEqual(sc.tax_notices({"欠税公告数": 37}), 37)
+        self.assertFalse(sc.has_tax({"欠税公告数": 0}), "0 不算有欠税")
+        self.assertFalse(sc.has_tax({}), "未查不算有欠税")
+        self.assertTrue(sc.has_tax({"欠税公告数": 1}))
+
+    def test_tax_zero_is_valid_value_not_falsy(self):
+        """0 是有效值。用 `if not v` 判空会把「查过没欠税」误判成「没查」。"""
+        row = {"欠税公告数": 0}
+        self.assertIsNotNone(self.sc.tax_notices(row))
+        # 列表包裹也要能读
+        self.assertEqual(self.sc.tax_notices({"欠税公告数": [12]}), 12)
+        # 迁移期兼容：字段未建时串在司法标签里
+        self.assertEqual(self.sc.tax_notices({"司法标签": "执x3；终x1；失x0；限x2；欠x9"}), 9)
+
+    def test_tax_plus_piaojiao_derives_cross_hit(self):
+        """票交所 + 有欠税 → 自动构成交叉命中，不依赖人工填字段。"""
+        sc = self.sc
+        row = {"信号源": "SRC票交所", "信号明细": "未披露", "欠税公告数": 5}
+        self.assertEqual(sc.derived_cross_sources(row), {"票交所", "欠税"})
+        self.assertTrue(sc.is_cross_hit(row))
+        self.assertEqual(sc.halflife_for(row, "票交所·当期在榜"), 180)
+
+    def test_tax_zero_does_not_create_cross_hit(self):
+        """查过无欠税不构成第二个源——否则「没问题」会被当成证据提分。"""
+        sc = self.sc
+        row = {"信号源": "SRC票交所", "信号明细": "未披露", "欠税公告数": 0}
+        self.assertEqual(sc.derived_cross_sources(row), {"票交所"})
+        self.assertFalse(sc.is_cross_hit(row))
+        self.assertEqual(sc.halflife_for(row, "票交所·当期在榜"), 120)
+
+    def test_tax_only_is_not_cross_hit(self):
+        """只有欠税、没有其他源 → 单源，不构成交叉命中。"""
+        sc = self.sc
+        row = {"欠税公告数": 50}
+        self.assertEqual(sc.derived_cross_sources(row), {"欠税"})
+        self.assertFalse(sc.is_cross_hit(row))
+
+    def test_judicial_not_auto_counted_as_cross_source(self):
+        """司法/破产不进自动推导——它们已在风险公式 js 项里计过，再当源是重复计分。"""
+        sc = self.sc
+        row = {"信号源": "SRC票交所", "信号明细": "未披露",
+               "司法标签": "执x20；终x5；失x3；限x9", "破产申请": 1}
+        derived = sc.derived_cross_sources(row)
+        self.assertNotIn("执行", derived)
+        self.assertNotIn("破产网", derived)
+
+    def test_declared_and_derived_union(self):
+        """人工声明的源与数据推导的源取并集，互不覆盖。"""
+        sc = self.sc
+        row = {"交叉验证源": ["执行"], "欠税公告数": 3}
+        self.assertEqual(sc.cross_sources(row), {"执行", "欠税"})
+        self.assertEqual(sc.cross_count(row), 2)
+
+    def test_tax_raises_score_for_old_signal(self):
+        """欠税作为第二源，让老信号衰减更慢（分更高），且不改风险分公式。"""
+        sc = self.sc
+        base = {"信号日期": "2026-06-25T00:00:00.000+08:00",
+                "信号源": "SRC票交所", "信号明细": "未披露",
+                "司法标签": "执x5；终x2；失x0；限x3", "财产线索数": 100,
+                "预估价值(亿)": 3.0, "窗口状态": "可触达"}
+        with_tax = dict(base, 欠税公告数=12)
+        with_zero = dict(base, 欠税公告数=0)
+        as_of = dt.datetime(2026, 12, 22, tzinfo=sc.CST)
+        s_tax = sc.risk_score(with_tax, as_of)
+        s_zero = sc.risk_score(with_zero, as_of)
+        self.assertGreater(s_tax, s_zero, "有欠税应更高——因为半衰期延长")
+        # 交叉命中只改半衰期，不该动 base/core：新鲜度之比应恰为 180/120 的指数比
+        import math
+        expect = 0.5 ** (180 / 180) / (0.5 ** (180 / 120))
+        self.assertAlmostEqual(s_tax / s_zero, expect, places=2)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

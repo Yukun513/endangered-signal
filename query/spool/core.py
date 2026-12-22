@@ -64,6 +64,21 @@ WRITE_TYPES = {
     "窗口状态": "select",
 }
 WRITE_WHITELIST = frozenset(WRITE_TYPES)
+
+# 2026-12-22：欠税公告数（企查查 QSGGCount）。此前抓到但被 spool 层丢弃，现落库。
+#
+# 为什么**单独放**、不跟进 WRITE_TYPES：
+#   WRITE_TYPES 兼任两件事——「写入白名单」和「必填字段校验」。跟进它就会变成
+#   schema 里没有该字段就整批报错（实测把 25 项测试打挂）。
+#   而欠税是**增量补强**，不是流程必需：旧表没这个字段时，抓数应该照常跑、
+#   只是欠税不落库，而不是整批停机。所以放进白名单、但不强制要求存在。
+OPTIONAL_WRITE_TYPES = {
+    "欠税公告数": "number",
+}
+WRITE_WHITELIST = frozenset(WRITE_TYPES) | frozenset(OPTIONAL_WRITE_TYPES)
+
+# normalize_entry 内部用它判断表里有没有该可选字段
+TAX_FIELD_NAME = "欠税公告数"
 FORBIDDEN_FIELDS = frozenset({"债务人", "综合分", "record_id", "rid"})
 SNAPSHOT_HINT = {"review_indices": [203, 241], "fresh_start_index": 257}
 
@@ -156,6 +171,15 @@ def validate_schema(fields: list[dict[str, Any]]) -> dict[str, dict[str, Any]]:
         if field.get("type") != expected_type:
             raise SchemaError(
                 f"field {name} type drift: expected {expected_type}, got {field.get('type')}"
+            )
+    # 可选字段：不存在则跳过（旧表照常跑），存在则类型必须对——否则写入会静默失败。
+    for name, expected_type in OPTIONAL_WRITE_TYPES.items():
+        field = by_name.get(name)
+        if field is None:
+            continue
+        if field.get("type") != expected_type:
+            raise SchemaError(
+                f"optional field {name} type drift: expected {expected_type}, got {field.get('type')}"
             )
     options = {
         opt.get("name")
@@ -519,6 +543,7 @@ def normalize_entry(
     run_id: str,
     mmdd: str,
     status_options: set[str],
+    optional_fields: set[str] | None = None,
 ) -> dict[str, Any]:
     if result.get("fatal") or result.get("__batch3Fatal"):
         raise QccDataError(str(result.get("fatal") or result.get("__batch3Fatal")))
@@ -631,6 +656,11 @@ def normalize_entry(
     shi = risk_count(risk, "shi", ("失", "失信", "失信被执行人"))
     xian = risk_count(risk, "xian", ("限", "限制高消费"))
     po = risk_count(risk, "po", ("破", "强制清算与破产案件"))
+    # 2026-12-22：欠税公告数。此前 qcc_batch3_v2.js 已经抓了 ci.QSGGCount（字段名 qian），
+    # 但本函数组装 meta.risk 时只取 zx/zhong/shi/xian/po，qian 被直接丢弃。
+    # 实测 262 家：有欠税 62 家（23.7%），其中 15 家司法四标签全零——
+    # 这批企业此前在系统里风险信号约等于零，欠税是它们唯一的独立恶化证据。
+    qian = risk_count(risk, "qian", ("欠税", "欠税公告"))
     judicial = (
         f"执x{risk_display(zx)}；终x{risk_display(zhong)}；"
         f"失x{risk_display(shi)}；限x{risk_display(xian)}"
@@ -661,6 +691,11 @@ def normalize_entry(
             "司法标签": judicial,
         }
     )
+    # 欠税公告数：三态语义。None=没抓到（不写，保留旧值），0=查过无欠税（写 0），
+    # >0=有欠税。0 必须写进去——它和「从没查过」在周报打分里含义完全不同。
+    # 表里若还没这个字段（旧表/未迁移），跳过而不是报错，抓数主流程不受影响。
+    if qian is not None and (optional_fields is None or TAX_FIELD_NAME in optional_fields):
+        fields["欠税公告数"] = qian
     if status is not None:
         fields["存续状态"] = status
         # 2026-12-03：主体资格灭失必须同步关窗口。只写「存续状态」时，
@@ -679,6 +714,8 @@ def normalize_entry(
     ]
     if po is not None:
         segments.append(f"破产申请{po}")
+    if qian:
+        segments.append(f"欠税公告{qian}条")
     if partners_text is not None:
         segments.append("股东：" + partners_text)
     if estimate["capped"]:
@@ -700,7 +737,7 @@ def normalize_entry(
             "clue_display": clue_display,
             "estimate": estimate,
             "tier": tier,
-            "risk": {"zx": zx, "zhong": zhong, "shi": shi, "xian": xian, "po": po},
+            "risk": {"zx": zx, "zhong": zhong, "shi": shi, "xian": xian, "po": po, "qian": qian},
             "status": status,
             "keyno": firm.get("keyno"),
         }
@@ -736,6 +773,8 @@ def make_payload(
     status_options = {
         opt.get("name") for opt in (by_name["存续状态"].get("options") or []) if isinstance(opt, dict)
     }
+    # 表里实际存在的可选字段。旧表没有「欠税公告数」时这里就是空集，写入自动跳过。
+    optional_present = {n for n in OPTIONAL_WRITE_TYPES if n in by_name}
     for item in batch:
         candidates = [
             (i, r)
@@ -754,6 +793,7 @@ def make_payload(
             run_id=run_id,
             mmdd=mmdd,
             status_options=status_options,
+            optional_fields=optional_present,
         )
         fields = normalized["fields"]
         unknown = set(fields) - WRITE_WHITELIST

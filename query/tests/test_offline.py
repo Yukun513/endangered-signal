@@ -98,6 +98,19 @@ def fields_envelope():
     return load(FIX / "fields_raw.json")
 
 
+def fields_with_tax():
+    """在夹具字段表上补一个「欠税公告数」，模拟已迁移的新表。
+
+    不直接改夹具文件：那样旧表场景（字段不存在）就没法测了，
+    而「旧表照常跑」正是这次修复的核心约束。
+    """
+    env = copy.deepcopy(fields_envelope())
+    env["data"]["fields"].append(
+        {"name": "欠税公告数", "type": "number", "id": "fldOFFLINETAX"}
+    )
+    return env["data"]["fields"]
+
+
 def rec_id(n: int) -> str:
     return f"recOFFLINE{n:05d}"
 
@@ -353,6 +366,69 @@ class MappingTests(OfflineCase):
         payload, _ = self.normalize_one(result)
         tag = payload["update_records"][rec_id(21)]["司法标签"]
         self.assertEqual(tag, "执x缺失；终x缺失；失x缺失；限x0")
+
+    # ---- 欠税公告数（2026-12-22 接入）------------------------------------
+    # 数据来源是企查查 QSGGCount（抓取脚本的 qian 字段），此前 spool 层丢弃。
+
+    def test_tax_field_skipped_when_table_lacks_it(self):
+        """旧表没有「欠税公告数」字段时，不能整批报错，只是不写这一项。
+
+        这条锁住一个真实踩过的坑：把新字段直接塞进 WRITE_TYPES，
+        会让 schema 校验变成「必须存在」，实测 25 项测试整片打挂。
+        """
+        result = load(FIX / "results" / "r21.json")
+        result["risk"]["qian"] = 37
+        payload, _ = self.normalize_one(result)
+        fields = payload["update_records"][rec_id(21)]
+        self.assertNotIn("欠税公告数", fields, "夹具表无该字段，应跳过而非报错")
+        # 主流程不受影响：其余字段照常写
+        self.assertIn("司法标签", fields)
+        self.assertIn("跟进记录", fields)
+        # 跟进记录里仍应留下文字证据，人看得到
+        self.assertIn("欠税公告37条", fields["跟进记录"])
+
+    def test_tax_field_written_when_table_has_it(self):
+        """表里有该字段时必须写进去，且三态语义正确。"""
+        result = load(FIX / "results" / "r21.json")
+        result["risk"]["qian"] = 12
+        payload, _ = make_payload(
+            [self.batch_item(21, result["name"])],
+            [dict(result, rid=rec_id(21))],
+            run_id="spool-test",
+            mmdd="11-26",
+            schema_fields=fields_with_tax(),
+        )
+        fields = payload["update_records"][rec_id(21)]
+        self.assertEqual(fields["欠税公告数"], 12)
+
+    def test_tax_zero_is_written_not_dropped(self):
+        """0 = 查过无欠税，必须落库；它和「从没查过（None）」含义完全不同。"""
+        result = load(FIX / "results" / "r21.json")
+        result["risk"]["qian"] = 0
+        payload, _ = make_payload(
+            [self.batch_item(21, result["name"])],
+            [dict(result, rid=rec_id(21))],
+            run_id="spool-test",
+            mmdd="11-26",
+            schema_fields=fields_with_tax(),
+        )
+        fields = payload["update_records"][rec_id(21)]
+        self.assertEqual(fields["欠税公告数"], 0)
+        self.assertNotIn("欠税公告", fields["跟进记录"], "0 条不该占用跟进记录篇幅")
+
+    def test_tax_missing_is_not_written_as_zero(self):
+        """抓不到（None）时不能写成 0——那会把「未查」伪装成「查过无欠税」。"""
+        result = load(FIX / "results" / "r21.json")
+        result["risk"]["qian"] = None
+        payload, _ = make_payload(
+            [self.batch_item(21, result["name"])],
+            [dict(result, rid=rec_id(21))],
+            run_id="spool-test",
+            mmdd="11-26",
+            schema_fields=fields_with_tax(),
+        )
+        fields = payload["update_records"][rec_id(21)]
+        self.assertNotIn("欠税公告数", fields, "None 应保留旧值，不写入")
 
     def test_thresholds_lower_bounds_and_units(self):
         self.assertEqual([value_tier(v) for v in (10, 3, 1, 0.3, 0.299, 0, None)], [T1, T2, T3, T4, T5, T5, PENDING])
