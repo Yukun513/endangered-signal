@@ -77,11 +77,20 @@ WRITE_WHITELIST = frozenset(WRITE_TYPES)
 #   只是欠税不落库，而不是整批停机。所以放进白名单、但不强制要求存在。
 OPTIONAL_WRITE_TYPES = {
     "欠税公告数": "number",
+    # 2026-12-23：以下 4 项为增量补强字段，表 01 建好对应列后自动落库，未建列时自动跳过不报错。
+    "统一社会信用代码": "text",
+    "劳动争议数": "number",
+    "经营异常数": "number",
+    "动产抵押数": "number",
 }
 WRITE_WHITELIST = frozenset(WRITE_TYPES) | frozenset(OPTIONAL_WRITE_TYPES)
 
 # normalize_entry 内部用它判断表里有没有该可选字段
 TAX_FIELD_NAME = "欠税公告数"
+USCC_FIELD_NAME = "统一社会信用代码"
+LABOR_FIELD_NAME = "劳动争议数"
+ABNORMAL_FIELD_NAME = "经营异常数"
+PLEDGE_FIELD_NAME = "动产抵押数"
 FORBIDDEN_FIELDS = frozenset({"债务人", "综合分", "record_id", "rid"})
 SNAPSHOT_HINT = {"review_indices": [203, 241], "fresh_start_index": 257}
 
@@ -666,6 +675,15 @@ def normalize_entry(
     # 实测 262 家：有欠税 62 家（23.7%），其中 15 家司法四标签全零——
     # 这批企业此前在系统里风险信号约等于零，欠税是它们唯一的独立恶化证据。
     qian = risk_count(risk, "qian", ("欠税", "欠税公告"))
+    laowu = risk_count(risk, "laowu", ("劳动争议", "劳务"))
+    jyyc = risk_count(risk, "jyyc", ("经营异常",))
+    zc = risk_count(risk, "zc", ("动产抵押",))
+    if zc is None:
+        zc = risk_count(risk, "dongjie", ("动产抵押",))
+    raw_uscc = cell_text(
+        firm.get("uscc") or firm.get("credit_code") or firm.get("CreditCode")
+    ).strip().upper()
+    uscc = raw_uscc if re.fullmatch(r"[0-9A-Z]{15,20}", raw_uscc) else None
     judicial = (
         f"执x{risk_display(zx)}；终x{risk_display(zhong)}；"
         f"失x{risk_display(shi)}；限x{risk_display(xian)}"
@@ -700,7 +718,17 @@ def normalize_entry(
     # >0=有欠税。0 必须写进去——它和「从没查过」在周报打分里含义完全不同。
     # 表里若还没这个字段（旧表/未迁移），跳过而不是报错，抓数主流程不受影响。
     if qian is not None and (optional_fields is None or TAX_FIELD_NAME in optional_fields):
-        fields["欠税公告数"] = qian
+        fields[TAX_FIELD_NAME] = qian
+    # 2026-12-23：统一社会信用代码与三项风险计数（劳动争议/经营异常/动产抵押），
+    # 均按三态语义落库；表 01 建列后自动写入，未建列时静默跳过不阻断查数。
+    if uscc is not None and (optional_fields is None or USCC_FIELD_NAME in optional_fields):
+        fields[USCC_FIELD_NAME] = uscc
+    if laowu is not None and (optional_fields is None or LABOR_FIELD_NAME in optional_fields):
+        fields[LABOR_FIELD_NAME] = laowu
+    if jyyc is not None and (optional_fields is None or ABNORMAL_FIELD_NAME in optional_fields):
+        fields[ABNORMAL_FIELD_NAME] = jyyc
+    if zc is not None and (optional_fields is None or PLEDGE_FIELD_NAME in optional_fields):
+        fields[PLEDGE_FIELD_NAME] = zc
     if status is not None:
         fields["存续状态"] = status
         # 2026-12-03：主体资格灭失必须同步关窗口。只写「存续状态」时，
@@ -721,6 +749,12 @@ def normalize_entry(
         segments.append(f"破产申请{po}")
     if qian:
         segments.append(f"欠税公告{qian}条")
+    if laowu:
+        segments.append(f"劳动争议{laowu}件")
+    if jyyc:
+        segments.append(f"经营异常{jyyc}条")
+    if zc:
+        segments.append(f"动产抵押{zc}条")
     if partners_text is not None:
         segments.append("股东：" + partners_text)
     if estimate["capped"]:
@@ -742,7 +776,18 @@ def normalize_entry(
             "clue_display": clue_display,
             "estimate": estimate,
             "tier": tier,
-            "risk": {"zx": zx, "zhong": zhong, "shi": shi, "xian": xian, "po": po, "qian": qian},
+            "risk": {
+                "zx": zx,
+                "zhong": zhong,
+                "shi": shi,
+                "xian": xian,
+                "po": po,
+                "qian": qian,
+                "laowu": laowu,
+                "jyyc": jyyc,
+                "zc": zc,
+            },
+            "uscc": uscc,
             "status": status,
             "keyno": firm.get("keyno"),
         }

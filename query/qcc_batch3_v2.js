@@ -193,8 +193,13 @@ async function main(){
     const partners = Array.isArray(cd.Partners) ? cd.Partners.slice(0,5).map(p => [
       p.StockName || null, p.StockPercent || null, Array.isArray(p.Tags) ? p.Tags.join('/') : null
     ]) : null;
+    const cleanUscc = (v) => {
+      const s = String(v || '').trim().toUpperCase();
+      return /^[0-9A-Z]{15,20}$/.test(s) ? s : null;
+    };
     return {firm: {
-      keyno, name: actualName, status: cd.Status || null, score: count(ci.EntCreditScore),
+      keyno, name: actualName, uscc: cleanUscc(cd.CreditCode || cd.CreditNo),
+      status: cd.Status || null, score: count(ci.EntCreditScore),
       regcap: cd.RegistCapi || null,
       clueSelf: count(ci.PropertyClueCount), clueRelated: count(related),
       PropertyClueCount: count(ci.PropertyClueCount), RelatedCount: count(related),

@@ -13,6 +13,10 @@ async function main(){
     return null;
   };
   const cleanName = (v) => String(v || '').replace(/<\/?em>/g, '').trim();
+  const cleanUscc = (v) => {
+    const s = String(v || '').trim().toUpperCase();
+    return /^[0-9A-Z]{15,20}$/.test(s) ? s : null;
+  };
   const text = document.body && document.body.innerText;
   if (!text) return null;
 // Units: 万/亿 see the common banners; 元 appears on micro-amount firms (e.g. 线索 92 预估价值4300 元).
@@ -28,7 +32,8 @@ async function main(){
   const exceptions = Array.isArray(cd.Exceptions) ? cd.Exceptions.length : count(ci.CIECount);
   const keyno = cd.KeyNo || cd.Unique || pageKeyno;
   const firm = {
-    keyno, name: cleanName(cd.Name), status: cd.Status || null, score: count(ci.EntCreditScore),
+    keyno, name: cleanName(cd.Name), uscc: cleanUscc(cd.CreditCode || cd.CreditNo),
+    status: cd.Status || null, score: count(ci.EntCreditScore),
     regcap: cd.RegistCapi || null,
     clueSelf: count(ci.PropertyClueCount), clueRelated: count(related),
     PropertyClueCount: count(ci.PropertyClueCount), RelatedCount: count(related),

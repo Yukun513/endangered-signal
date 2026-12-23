@@ -280,3 +280,16 @@ test('a recent 425 in this session pre-pauses instead of resuming at full speed'
   assert.equal(run.calls.length, 1);
   assert.ok(run.waits.includes(180000), 'expected a 3-minute pre-pause before touching QCC again');
 });
+
+test('extracts normalized CreditCode as uscc and rejects placeholders', async () => {
+  const name = '统一代码测试有限公司';
+  const run = await runBatch([item(1, name)], async (url) => {
+    if (url.includes('/web/search')) return searchState([{Name: name, KeyNo: 'k-uscc'}]);
+    return firmState(name, 'k-uscc', {LaborCaseCount: 4, MPledgeCount: 2}, {CreditCode: '91500000ma60abc123'});
+  });
+  const firm = run.window.__batch3Results[0].firm;
+  assert.equal(firm.uscc, '91500000MA60ABC123');
+  assert.equal(firm.risk.laowu, 4);
+  assert.equal(firm.risk.zc, 2);
+});
+

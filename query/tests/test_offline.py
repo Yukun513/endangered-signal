@@ -433,6 +433,43 @@ class MappingTests(OfflineCase):
         fields = payload["update_records"][rec_id(21)]
         self.assertNotIn("欠税公告数", fields, "None 应保留旧值，不写入")
 
+    def test_extra_optional_fields_written_when_present_and_skipped_when_absent(self):
+        """2026-12-23：统一社会信用代码/劳动争议数/经营异常数/动产抵押数按可选列落库。"""
+        result = load(FIX / "results" / "r21.json")
+        result["uscc"] = "91500000ma6012345x"
+        result["risk"]["laowu"] = 5
+        result["risk"]["jyyc"] = 0
+        result["risk"]["zc"] = 3
+
+        # 旧表未建列时跳过，不报错，但跟进记录留痕
+        payload_old, _ = self.normalize_one(result)
+        old_fields = payload_old["update_records"][rec_id(21)]
+        for col in ("统一社会信用代码", "劳动争议数", "经营异常数", "动产抵押数"):
+            self.assertNotIn(col, old_fields)
+        self.assertIn("劳动争议5件", old_fields["跟进记录"])
+        self.assertIn("动产抵押3条", old_fields["跟进记录"])
+        self.assertNotIn("经营异常", old_fields["跟进记录"])
+
+        # 表 01 建列后自动写入，且严格守三态（0 也写入，大小写归一）
+        extended_schema = list(fields_with_tax()) + [
+            {"field_id": "fldUSCC", "name": "统一社会信用代码", "type": "text"},
+            {"field_id": "fldLAOWU", "name": "劳动争议数", "type": "number"},
+            {"field_id": "fldJYYC", "name": "经营异常数", "type": "number"},
+            {"field_id": "fldZC", "name": "动产抵押数", "type": "number"},
+        ]
+        payload_new, _ = make_payload(
+            [self.batch_item(21, result["name"])],
+            [dict(result, rid=rec_id(21))],
+            run_id="spool-test",
+            mmdd="11-26",
+            schema_fields=extended_schema,
+        )
+        new_fields = payload_new["update_records"][rec_id(21)]
+        self.assertEqual(new_fields["统一社会信用代码"], "91500000MA6012345X")
+        self.assertEqual(new_fields["劳动争议数"], 5)
+        self.assertEqual(new_fields["经营异常数"], 0)
+        self.assertEqual(new_fields["动产抵押数"], 3)
+
     def test_thresholds_lower_bounds_and_units(self):
         self.assertEqual([value_tier(v) for v in (10, 3, 1, 0.3, 0.299, 0, None)], [T1, T2, T3, T4, T5, T5, PENDING])
         self.assertEqual(parse_estimate("8431万")["value"], 0.8431)
