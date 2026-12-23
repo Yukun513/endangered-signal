@@ -1,0 +1,160 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 355" width="100%" role="img" aria-label="濒危企业信号检测系统数据流向与分叉脉络图">
+  <defs>
+    <marker id="arr-solid" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1f5fa8"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1f7a4d"/>
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#6b4c9a"/>
+    </marker>
+    <style>
+      .bg { fill: #f6f8fa; stroke: #d8dde5; stroke-width: 1; }
+      .card { fill: #ffffff; stroke: #d8dde5; stroke-width: 1; }
+      .t { font-family: "Microsoft YaHei","PingFang SC","Noto Sans CJK SC",-apple-system,sans-serif; font-size: 12px; font-weight: 700; fill: #1a1d21; }
+      .d { font-family: "Microsoft YaHei","PingFang SC","Noto Sans CJK SC",-apple-system,sans-serif; font-size: 10.2px; fill: #5a6270; }
+      .lbl { font-family: "Microsoft YaHei","PingFang SC","Noto Sans CJK SC",-apple-system,sans-serif; font-size: 9.8px; font-weight: 600; fill: #475569; }
+      .lbl-b { fill: #1f5fa8; }
+      .lbl-g { fill: #1f7a4d; }
+      .lbl-p { fill: #6b4c9a; }
+      .leg { font-family: "Microsoft YaHei","PingFang SC","Noto Sans CJK SC",-apple-system,sans-serif; font-size: 10px; fill: #5a6270; }
+    </style>
+  </defs>
+
+  <!-- 外框底板 -->
+  <rect x="2" y="2" width="916" height="351" rx="6" class="bg"/>
+
+  <!-- ① 外部信号源 -->
+  <g>
+    <rect x="14" y="24" width="156" height="76" rx="4" class="card"/>
+    <rect x="14" y="24" width="4" height="76" rx="2" fill="#1f5fa8"/>
+    <text x="26" y="45" class="t">① 外部信号源</text>
+    <text x="26" y="64" class="d">票交所逾期月榜 · 集团反查</text>
+    <text x="26" y="81" class="d">欠税公告 · 后续终本/破产网</text>
+  </g>
+
+  <!-- ② 表01 申请前信号池 -->
+  <g>
+    <rect x="204" y="24" width="164" height="76" rx="4" class="card"/>
+    <rect x="204" y="24" width="4" height="76" rx="2" fill="#a8620a"/>
+    <text x="216" y="45" class="t">② 表01 申请前信号池</text>
+    <text x="216" y="64" class="d">386 家 · 唯一在池主表</text>
+    <text x="216" y="81" class="d">查数层唯一可写 · 周报只读</text>
+  </g>
+
+  <!-- ③ 每日深查 -->
+  <g>
+    <rect x="204" y="132" width="164" height="68" rx="4" class="card"/>
+    <rect x="204" y="132" width="4" height="68" rx="2" fill="#a8620a"/>
+    <text x="216" y="152" class="t">③ 每日深查 ≤20家</text>
+    <text x="216" y="170" class="d">企查查普通账号 · 防风控</text>
+    <text x="216" y="186" class="d">司法/线索/估值/欠税/代码</text>
+  </g>
+
+  <!-- ④ 双分制打分与闸门 -->
+  <g>
+    <rect x="412" y="24" width="174" height="76" rx="4" class="card"/>
+    <rect x="412" y="24" width="4" height="76" rx="2" fill="#a8620a"/>
+    <text x="424" y="45" class="t">④ 双分制打分与闸门</text>
+    <text x="424" y="64" class="d">风险分 + 机会分 → 综合分</text>
+    <text x="424" y="81" class="d">川渝 · 零司法/破产转观察</text>
+  </g>
+
+  <!-- ⑤ 表03 归档（已出池） -->
+  <g>
+    <rect x="412" y="132" width="174" height="68" rx="4" class="card"/>
+    <rect x="412" y="132" width="4" height="68" rx="2" fill="#1f5fa8"/>
+    <text x="424" y="152" class="t">⑤ 表03 归档（已出池）</text>
+    <text x="424" y="170" class="d">注销/吊销：建03→验→删01</text>
+    <text x="424" y="186" class="d">兼作回测「辅标签」</text>
+  </g>
+
+  <!-- ⑦ 周报推送（上分支） -->
+  <g>
+    <rect x="636" y="14" width="270" height="66" rx="4" class="card"/>
+    <rect x="636" y="14" width="4" height="66" rx="2" fill="#1f7a4d"/>
+    <text x="648" y="34" class="t">⑦ 周报推送（周四 16:00 · 仅私聊）</text>
+    <text x="648" y="52" class="d">10行轮换 + 观察区 + 存量旧卷回挂</text>
+    <text x="648" y="68" class="d">→ 团队实际跟进转化（验「值不值得做」）</text>
+  </g>
+
+  <!-- ⑥ 表04 分数快照（中分支） -->
+  <g>
+    <rect x="636" y="94" width="270" height="66" rx="4" class="card"/>
+    <rect x="636" y="94" width="4" height="66" rx="2" fill="#1f7a4d"/>
+    <text x="648" y="114" class="t">⑥ 表04 分数快照（发报后自动落盘）</text>
+    <text x="648" y="132" class="d">冻结当期输入 + 抽样回读 · 只增不改</text>
+    <text x="648" y="148" class="d">明细 / 摘要 / 缺口三类留痕（唯一时点证据）</text>
+  </g>
+
+  <!-- ⑧ 表02 已破申台账 -->
+  <g>
+    <rect x="14" y="232" width="174" height="78" rx="4" class="card"/>
+    <rect x="14" y="232" width="4" height="78" rx="2" fill="#6b4c9a"/>
+    <text x="26" y="253" class="t">⑧ 表02 已破申台账</text>
+    <text x="26" y="272" class="d">286 家 · 破产重整网站扫描</text>
+    <text x="26" y="289" class="d">只读裁判集 · 绝不参与打分</text>
+  </g>
+
+  <!-- ⑨ 防泄漏回测验证（汇合） -->
+  <g>
+    <rect x="636" y="222" width="270" height="88" rx="4" class="card"/>
+    <rect x="636" y="222" width="4" height="88" rx="2" fill="#6b4c9a"/>
+    <text x="648" y="243" class="t">⑨ 防泄漏回测验证（主/辅分开算）</text>
+    <text x="648" y="261" class="d">召回率 · 精确率 · 提升度(Lift) · 提前期</text>
+    <text x="648" y="278" class="d">验「抓得准不准、早不早、入口漏多少」</text>
+    <text x="648" y="295" class="d">不回流打分 · 信用代码+名称双路对齐</text>
+  </g>
+
+  <!-- 连线与分叉脉络 -->
+  <!-- ① → ② -->
+  <path d="M 170 62 H 201" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-solid)"/>
+  <text x="175" y="55" class="lbl">入池</text>
+
+  <!-- ② ⇄ ③ -->
+  <path d="M 262 100 V 129" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-solid)"/>
+  <text x="234" y="119" class="lbl">选批</text>
+  <path d="M 310 132 V 103" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-solid)"/>
+  <text x="316" y="119" class="lbl">写回+回读</text>
+
+  <!-- ② --只读--> ④ -->
+  <path d="M 368 62 H 409" fill="none" stroke="#1f5fa8" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-blue)"/>
+  <text x="378" y="55" class="lbl lbl-b">只读</text>
+
+  <!-- ③ → ⑤ -->
+  <path d="M 368 166 H 409" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-solid)"/>
+  <text x="371" y="159" class="lbl">注销/吊销</text>
+
+  <!-- ④ 分叉到 ⑦（上支）和 ⑥（中支） -->
+  <path d="M 586 52 H 608 V 47 H 633" fill="none" stroke="#1f7a4d" stroke-width="1.6" marker-end="url(#arr-green)"/>
+  <path d="M 586 72 H 608 V 127 H 633" fill="none" stroke="#1f7a4d" stroke-width="1.6" marker-end="url(#arr-green)"/>
+  <text x="592" y="38" class="lbl lbl-g">交付</text>
+  <text x="592" y="140" class="lbl lbl-g">留证</text>
+
+  <!-- ⑥ → ⑨ -->
+  <path d="M 771 160 V 219" fill="none" stroke="#1f7a4d" stroke-width="1.5" marker-end="url(#arr-green)"/>
+  <text x="778" y="194" class="lbl lbl-g">历史时点分数</text>
+
+  <!-- ⑤ --辅标签--> ⑨ -->
+  <path d="M 499 200 V 252 H 633" fill="none" stroke="#6b4c9a" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-purple)"/>
+  <text x="508" y="245" class="lbl lbl-p">辅标签（吊销/注销）</text>
+
+  <!-- ⑧ --主标签--> ⑨ -->
+  <path d="M 188 282 H 633" fill="none" stroke="#6b4c9a" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-purple)"/>
+  <text x="320" y="275" class="lbl lbl-p">主标签（破产受理 / 预重整裁定日）</text>
+
+  <!-- 底部图例 -->
+  <line x1="16" y1="322" x2="904" y2="322" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="20" y1="338" x2="46" y2="338" stroke="#475569" stroke-width="1.6" marker-end="url(#arr-solid)"/>
+  <text x="54" y="342" class="leg">实线：数据写入 / 业务流转</text>
+
+  <line x1="230" y1="338" x2="256" y2="338" stroke="#1f5fa8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-blue)"/>
+  <text x="264" y="342" class="leg">蓝虚线：周报层对表01严格只读</text>
+
+  <line x1="475" y1="338" x2="501" y2="338" stroke="#6b4c9a" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-purple)"/>
+  <text x="509" y="342" class="leg">紫虚线：只读裁判集，仅用于离线回测（绝不回流打分）</text>
+</svg>

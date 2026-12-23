@@ -1,0 +1,385 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>濒危企业信号检测系统 · 现状方案（v2）</title>
+<style>
+  @page { size: A4; margin: 12mm 11mm; }
+  :root{
+    --ink:#1a1d21; --sub:#5a6270; --line:#d8dde5; --bg:#ffffff;
+    --blue:#1f5fa8; --blue-bg:#eef4fb; --amber:#a8620a; --amber-bg:#fdf5e8;
+    --green:#1f7a4d; --green-bg:#edf7f1; --red:#a83232; --red-bg:#fbeded;
+    --gray-bg:#f6f8fa;
+  }
+  *{box-sizing:border-box;}
+  body{
+    font-family:"Microsoft YaHei","PingFang SC",-apple-system,BlinkMacSystemFont,sans-serif;
+    font-size:9pt; line-height:1.52; color:var(--ink);
+    margin:0; padding:18px 22px; background:#f2f4f7;
+  }
+  .wrap{
+    max-width:960px; margin:0 auto; background:var(--bg);
+    padding:20px 24px; border-radius:6px; box-shadow:0 1px 6px rgba(0,0,0,.06);
+  }
+  @media print {
+    body{ background:#fff; padding:0; }
+    .wrap{ max-width:100%; padding:0; box-shadow:none; border-radius:0; }
+  }
+  h1{font-size:15pt; margin:0 0 3px; letter-spacing:.4px; font-weight:700;}
+  .sub{font-size:8.4pt; color:var(--sub); margin-bottom:10px; padding-bottom:7px; border-bottom:2px solid var(--ink);}
+  h2{font-size:10pt; margin:13px 0 6px; padding-left:7px; border-left:3px solid var(--blue); font-weight:700;}
+  h3{font-size:9pt; margin:8px 0 4px; font-weight:700; color:var(--blue);}
+  p{margin:4px 0;}
+  table{width:100%; border-collapse:collapse; margin:5px 0 7px; font-size:8.2pt;}
+  th{background:var(--gray-bg); border:1px solid var(--line); padding:4px 6px; text-align:left; font-weight:600;}
+  td{border:1px solid var(--line); padding:4px 6px; vertical-align:top;}
+  td.k{font-weight:600; color:var(--sub); white-space:nowrap; background:#fcfcfd;}
+  .flow{border:1px solid var(--line); border-radius:4px; padding:8px 9px; margin:6px 0; background:var(--gray-bg);}
+  .flow-row{display:flex; align-items:stretch; gap:5px; margin-bottom:5px;}
+  .flow-row:last-child{margin-bottom:0;}
+  .box{flex:1; border:1px solid var(--line); border-radius:3px; padding:5px 7px; background:#fff;}
+  .box .t{font-weight:700; font-size:8.3pt; margin-bottom:2px;}
+  .box .d{font-size:7.6pt; color:var(--sub); line-height:1.42;}
+  .box.in{border-left:3px solid var(--blue);}
+  .box.core{border-left:3px solid var(--amber);}
+  .box.out{border-left:3px solid var(--green);}
+  .arrow{display:flex; align-items:center; color:var(--sub); font-size:11pt; padding:0 1px;}
+  .tag{display:inline-block; padding:0 5px; border-radius:2px; font-size:7.3pt; font-weight:600; margin-right:3px;}
+  .t-blue{background:var(--blue-bg); color:var(--blue);}
+  .t-amber{background:var(--amber-bg); color:var(--amber);}
+  .t-green{background:var(--green-bg); color:var(--green);}
+  .t-red{background:var(--red-bg); color:var(--red);}
+  .note{background:var(--amber-bg); border-left:3px solid var(--amber); padding:5px 8px; margin:6px 0; font-size:8.3pt;}
+  .warn{background:var(--red-bg); border-left:3px solid var(--red); padding:5px 8px; margin:6px 0; font-size:8.3pt;}
+  .okbox{background:var(--green-bg); border-left:3px solid var(--green); padding:5px 8px; margin:6px 0; font-size:8.3pt;}
+  code{font-family:Consolas,Monaco,monospace; font-size:7.9pt; background:#f0f2f5; padding:0 3px; border-radius:2px;}
+  .formula{font-family:Consolas,Monaco,monospace; font-size:7.9pt; background:#f7f9fb; border:1px solid var(--line); border-radius:3px; padding:6px 8px; margin:4px 0; line-height:1.58; white-space:pre-wrap;}
+  ul{margin:3px 0 5px; padding-left:16px;}
+  li{margin:1.5px 0;}
+  .cols{display:flex; gap:9px;}
+  .cols>div{flex:1;}
+  .foot{margin-top:10px; padding-top:6px; border-top:1px solid var(--line); font-size:7.6pt; color:var(--sub);}
+  .num{display:inline-block; width:15px; height:15px; line-height:15px; text-align:center; background:var(--blue); color:#fff; border-radius:50%; font-size:7.6pt; font-weight:700; margin-right:4px;}
+  @media (max-width:720px){
+    .cols, .flow-row{flex-direction:column;}
+    .arrow{justify-content:center; transform:rotate(90deg); padding:2px 0;}
+  }
+</style>
+</head>
+<body>
+<div class="wrap">
+
+<h1>濒危企业信号检测系统 · 现状方案（v2）</h1>
+<div class="sub">目标：在破产程序启动前，基于公开信息识别高危且有资产可挖的企业，输出可接触商机清单　|　口径：川渝预重整业务　|　回测锚点：表02 已破申（主）+ 表03 注销吊销（辅）　|　更新：2026-12-23</div>
+
+<h2><span class="num">1</span>数据流向：从哪里进、到哪里去</h2>
+
+<div class="flow" style="padding:4px; background:transparent; border:none;">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 355" width="100%" style="display:block;" role="img" aria-label="濒危企业信号检测系统数据流向与分叉脉络图">
+  <defs>
+    <marker id="arr-solid" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#475569"/>
+    </marker>
+    <marker id="arr-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1f5fa8"/>
+    </marker>
+    <marker id="arr-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#1f7a4d"/>
+    </marker>
+    <marker id="arr-purple" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 0 1.5 L 9 5 L 0 8.5 z" fill="#6b4c9a"/>
+    </marker>
+  </defs>
+  <rect x="2" y="2" width="916" height="351" rx="6" fill="#f6f8fa" stroke="#d8dde5" stroke-width="1"/>
+  <!-- ① 外部信号源 -->
+  <rect x="14" y="24" width="156" height="76" rx="4" fill="#fff" stroke="#d8dde5"/>
+  <rect x="14" y="24" width="4" height="76" rx="2" fill="#1f5fa8"/>
+  <text x="26" y="45" font-size="12" font-weight="700" fill="#1a1d21">① 外部信号源</text>
+  <text x="26" y="64" font-size="10.2" fill="#5a6270">票交所逾期月榜 · 集团反查</text>
+  <text x="26" y="81" font-size="10.2" fill="#5a6270">欠税公告 · 后续终本/破产网</text>
+  <!-- ② 表01 申请前信号池 -->
+  <rect x="204" y="24" width="164" height="76" rx="4" fill="#fff" stroke="#d8dde5"/>
+  <rect x="204" y="24" width="4" height="76" rx="2" fill="#a8620a"/>
+  <text x="216" y="45" font-size="12" font-weight="700" fill="#1a1d21">② 表01 申请前信号池</text>
+  <text x="216" y="64" font-size="10.2" fill="#5a6270">386 家 · 唯一在池主表</text>
+  <text x="216" y="81" font-size="10.2" fill="#5a6270">查数层唯一可写 · 周报只读</text>
+  <!-- ③ 每日深查 -->
+  <rect x="204" y="132" width="164" height="68" rx="4" fill="#fff" stroke="#d8dde5"/>
+  <rect x="204" y="132" width="4" height="68" rx="2" fill="#a8620a"/>
+  <text x="216" y="152" font-size="12" font-weight="700" fill="#1a1d21">③ 每日深查 ≤20家</text>
+  <text x="216" y="170" font-size="10.2" fill="#5a6270">企查查普通账号 · 防风控</text>
+  <text x="216" y="186" font-size="10.2" fill="#5a6270">司法/线索/估值/欠税/代码</text>
+  <!-- ④ 双分制打分与闸门 -->
+  <rect x="412" y="24" width="174" height="76" rx="4" fill="#fff" stroke="#d8dde5"/>
+  <rect x="412" y="24" width="4" height="76" rx="2" fill="#a8620a"/>
+  <text x="424" y="45" font-size="12" font-weight="700" fill="#1a1d21">④ 双分制打分与闸门</text>
+  <text x="424" y="64" font-size="10.2" fill="#5a6270">风险分 + 机会分 → 综合分</text>
+  <text x="424" y="81" font-size="10.2" fill="#5a6270">川渝 · 零司法/破产转观察</text>
+  <!-- ⑤ 表03 归档 -->
+  <rect x="412" y="132" width="174" height="68" rx="4" fill="#fff" stroke="#d8dde5"/>
+  <rect x="412" y="132" width="4" height="68" rx="2" fill="#1f5fa8"/>
+  <text x="424" y="152" font-size="12" font-weight="700" fill="#1a1d21">⑤ 表03 归档（已出池）</text>
+  <text x="424" y="170" font-size="10.2" fill="#5a6270">注销/吊销：建03→验→删01</text>
+  <text x="424" y="186" font-size="10.2" fill="#5a6270">兼作回测「辅标签」</text>
+  <!-- ⑦ 周报推送 -->
+  <rect x="636" y="14" width="270" height="66" rx="4" fill="#fff" stroke="#d8dde5"/>
+  <rect x="636" y="14" width="4" height="66" rx="2" fill="#1f7a4d"/>
+  <text x="648" y="34" font-size="12" font-weight="700" fill="#1a1d21">⑦ 周报推送（周四 16:00 · 仅私聊）</text>
+  <text x="648" y="52" font-size="10.2" fill="#5a6270">10行轮换 + 观察区 + 存量旧卷回挂</text>
+  <text x="648" y="68" font-size="10.2" fill="#5a6270">→ 团队实际跟进转化（验「值不值得做」）</text>
+  <!-- ⑥ 表04 分数快照 -->
+  <rect x="636" y="94" width="270" height="66" rx="4" fill="#fff" stroke="#d8dde5"/>
+  <rect x="636" y="94" width="4" height="66" rx="2" fill="#1f7a4d"/>
+  <text x="648" y="114" font-size="12" font-weight="700" fill="#1a1d21">⑥ 表04 分数快照（发报后自动落盘）</text>
+  <text x="648" y="132" font-size="10.2" fill="#5a6270">冻结当期输入 + 抽样回读 · 只增不改</text>
+  <text x="648" y="148" font-size="10.2" fill="#5a6270">明细 / 摘要 / 缺口三类留痕（唯一时点证据）</text>
+  <!-- ⑧ 表02 已破申台账 -->
+  <rect x="14" y="232" width="174" height="78" rx="4" fill="#fff" stroke="#d8dde5"/>
+  <rect x="14" y="232" width="4" height="78" rx="2" fill="#6b4c9a"/>
+  <text x="26" y="253" font-size="12" font-weight="700" fill="#1a1d21">⑧ 表02 已破申台账</text>
+  <text x="26" y="272" font-size="10.2" fill="#5a6270">286 家 · 破产重整网站扫描</text>
+  <text x="26" y="289" font-size="10.2" fill="#5a6270">只读裁判集 · 绝不参与打分</text>
+  <!-- ⑨ 防泄漏回测验证 -->
+  <rect x="636" y="222" width="270" height="88" rx="4" fill="#fff" stroke="#d8dde5"/>
+  <rect x="636" y="222" width="4" height="88" rx="2" fill="#6b4c9a"/>
+  <text x="648" y="243" font-size="12" font-weight="700" fill="#1a1d21">⑨ 防泄漏回测验证（主/辅分开算）</text>
+  <text x="648" y="261" font-size="10.2" fill="#5a6270">召回率 · 精确率 · 提升度(Lift) · 提前期</text>
+  <text x="648" y="278" font-size="10.2" fill="#5a6270">验「抓得准不准、早不早、入口漏多少」</text>
+  <text x="648" y="295" font-size="10.2" fill="#5a6270">不回流打分 · 信用代码+名称双路对齐</text>
+  <!-- 连线与分叉脉络 -->
+  <path d="M 170 62 H 201" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-solid)"/>
+  <text x="175" y="55" font-size="9.8" font-weight="600" fill="#475569">入池</text>
+  <path d="M 262 100 V 129" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-solid)"/>
+  <text x="234" y="119" font-size="9.8" font-weight="600" fill="#475569">选批</text>
+  <path d="M 310 132 V 103" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-solid)"/>
+  <text x="316" y="119" font-size="9.8" font-weight="600" fill="#475569">写回+回读</text>
+  <path d="M 368 62 H 409" fill="none" stroke="#1f5fa8" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-blue)"/>
+  <text x="378" y="55" font-size="9.8" font-weight="600" fill="#1f5fa8">只读</text>
+  <path d="M 368 166 H 409" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-solid)"/>
+  <text x="371" y="159" font-size="9.8" font-weight="600" fill="#475569">注销/吊销</text>
+  <path d="M 586 52 H 608 V 47 H 633" fill="none" stroke="#1f7a4d" stroke-width="1.6" marker-end="url(#arr-green)"/>
+  <path d="M 586 72 H 608 V 127 H 633" fill="none" stroke="#1f7a4d" stroke-width="1.6" marker-end="url(#arr-green)"/>
+  <text x="592" y="38" font-size="9.8" font-weight="600" fill="#1f7a4d">交付</text>
+  <text x="592" y="140" font-size="9.8" font-weight="600" fill="#1f7a4d">留证</text>
+  <path d="M 771 160 V 219" fill="none" stroke="#1f7a4d" stroke-width="1.5" marker-end="url(#arr-green)"/>
+  <text x="778" y="194" font-size="9.8" font-weight="600" fill="#1f7a4d">历史时点分数</text>
+  <path d="M 499 200 V 252 H 633" fill="none" stroke="#6b4c9a" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-purple)"/>
+  <text x="508" y="245" font-size="9.8" font-weight="600" fill="#6b4c9a">辅标签（吊销/注销）</text>
+  <path d="M 188 282 H 633" fill="none" stroke="#6b4c9a" stroke-width="1.5" stroke-dasharray="4 3" marker-end="url(#arr-purple)"/>
+  <text x="320" y="275" font-size="9.8" font-weight="600" fill="#6b4c9a">主标签（破产受理 / 预重整裁定日）</text>
+  <!-- 底部图例 -->
+  <line x1="16" y1="322" x2="904" y2="322" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="20" y1="338" x2="46" y2="338" stroke="#475569" stroke-width="1.6" marker-end="url(#arr-solid)"/>
+  <text x="54" y="342" font-size="10" fill="#5a6270">实线：数据写入 / 业务流转</text>
+  <line x1="230" y1="338" x2="256" y2="338" stroke="#1f5fa8" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-blue)"/>
+  <text x="264" y="342" font-size="10" fill="#5a6270">蓝虚线：周报层对表01严格只读</text>
+  <line x1="475" y1="338" x2="501" y2="338" stroke="#6b4c9a" stroke-width="1.6" stroke-dasharray="4 3" marker-end="url(#arr-purple)"/>
+  <text x="509" y="342" font-size="10" fill="#5a6270">紫虚线：只读裁判集，仅用于离线回测（绝不回流打分）</text>
+</svg>
+</div>
+
+<p style="font-size:8.1pt; color:var(--sub); margin-top:3px">
+<b>两条闭环 + 一套裁判：</b>数据闭环 ①→②→③→④→⑥（自动留证）；业务闭环 ④→⑦→团队实际跟进转化回流；<b>⑧ 表02（主）+ ⑤ 表03（辅）只当裁判</b>，绝不回流打分，杜绝未来信息泄漏。
+</p>
+
+<h2><span class="num">2</span>信号池：四张表与当前字段状态</h2>
+
+<table>
+<tr><th style="width:14%">表</th><th style="width:8%">当前量</th><th style="width:40%">核心字段</th><th style="width:38%">职责与当前状态</th></tr>
+<tr>
+  <td class="k">01<br>申请前信号池</td>
+  <td>386</td>
+  <td>债务人、案号、信号源、信号日期、信号明细、司法标签（四项）、财产线索数、预估价值(亿)、价值档、窗口状态、存续状态、集团归属、查核日期（YYYY-MM-DD）、跟进记录、<b>欠税公告数</b></td>
+  <td>唯一在池主表，仅查数层可写。<br>
+  <span class="tag t-green">已接代码</span> 统一社会信用代码 / 劳动争议数 / 经营异常数 / 动产抵押数（表01建列即自动填，未建列不报错）<br>
+  <span class="tag t-blue">只展示</span> 基础分 / 半衰期天（人工核对用，不代入公式）</td>
+</tr>
+<tr>
+  <td class="k">02<br>已破申台账</td>
+  <td>286</td>
+  <td>债务人、案号、法院、申请人、裁定日期、裁定结果、重整进展、文书id、信号日期、集团归属</td>
+  <td>破产网扫描结果，<b>主回测裁判集</b>（只读，不参与打分）。<br>
+  <span class="tag t-amber">进行中</span> 补 3 列：是否曾进池 / 首次进池日 / 失效原因，完成 286 家入口漏报 vs 排序漏报分类</td>
+</tr>
+<tr>
+  <td class="k">03<br>归档（已出池）</td>
+  <td>27+</td>
+  <td>债务人、出池原因（注销/吊销）、出池说明、信号日期、信号明细、文书id、查核日期、跟进记录、历史备注</td>
+  <td>出池留痕，兼作回测<b>辅标签</b>（风险识别）。<br>
+  <span class="tag t-green">已修闭环</span> 同名已在 03 的企业也会同步删净 01，不再残留占池</td>
+</tr>
+<tr>
+  <td class="k">04<br>分数快照</td>
+  <td>按周<br>追加</td>
+  <td>快照批次、记录类型（明细/摘要/缺口）、快照日期、企业名、统一社会信用代码、<b>风险分</b>、<b>机会分</b>、排名、在池天数、是否进周报名单（含集团反标）、是否在观察区、构成明细（冻结综合分/窗口/信号日/查核日/破产申请/欠税/交叉源）、均值/中位/P25/P75</td>
+  <td><b>唯一可回测的时点证据</b>，严格只增不改。<br>
+  <span class="tag t-green">已自动落盘</span> 周四发报后用同一份冻结数据自动写入并抽样回读，历史回补严守基准日上限</td>
+</tr>
+</table>
+
+<h2><span class="num">3</span>计算与处理（当前已落地的双分制 v2）</h2>
+
+<div class="cols">
+<div>
+<h3>3.1 风险分（0~100，判「会不会倒」——回测看这个）</h3>
+<div class="formula">风险分 = 100 × (来源基础分^0.60 × 司法强度^0.40) × 新鲜度
+（与机会分严格正交，完全不混入财产线索或估值）
+
+来源基础分：票交所当期 1.00 / 集团母体 0.85
+            延迟披露 0.70 / 零命中 0.15 / 其他 0.50
+
+司法严重度：失信 3.0 > 终本 2.5 > 被执行 1.5 > 限高 0.5
+            对数压缩（上限 3000 打开平顶）
+
+严格三态（四项齐全硬判据）：
+  · 四项齐全且全 0 → 查过为零（0.12）
+  · 未查 或 缺项且已知为 0 → 未查（0.18）
+  · 已知任意项 > 0 → 按已知计数计分（0.25~1.0）
+
+半衰期：票交所当期 120天 / 延迟 150天 / 集团 180天
+        票交所 + 欠税双源命中 → 延长至 180天 + 排序 +3</div>
+</div>
+<div>
+<h3>3.2 机会分（0~100，判「值不值得碰」）与综合分</h3>
+<div class="formula">机会分 = 100 × 资产规模^0.6 × 线索丰富度^0.3 × 可触达^0.1
+
+资产规模：对数压缩（上限 4000亿），避免单户霸榜
+封顶保护：9999+亿等免费页封顶值保守压至 10亿
+缺失处理：无估值不静默当 0（04表按定版记0并标注）
+
+周报排序综合分：
+  综合分 = 0.6 × 风险分 + 0.4 × 机会分
+  （缺机会分时按 风险分 × 0.85，不直接归零）
+
+三道业务闸门：
+  ① 川渝地域闸门（独立主体限川渝，集团成员豁免）
+  ② 零司法（四项齐全且全 0）→ 转观察区，不进主榜
+  ③ 已有破产申请 → 转观察区，不进主榜</div>
+</div>
+</div>
+
+<h3>3.3 计算示例（以典型标的 A 公司为例）</h3>
+<div class="formula">条件：30天前上票交所当期榜；司法 执10/终5/失2/限20；预估资产 20亿、财产线索 150条；窗口「可触达」
+
+① 风险分 = 68.80
+   · 来源基础分 = 1.00（票交所当期）
+   · 司法加权 = 10×1.5 + 5×2.5 + 2×3.0 + 20×0.5 = 43.5 → 对数压缩 ln(44.5)/ln(3001) = 0.4740
+     映射到有司法区间：0.25 + 0.75×0.4740 = 0.6055
+   · 基础风险 = 1.00^0.60 × 0.6055^0.40 = 0.8182；时间新鲜度 = 0.5^(30/120) = 0.8409
+   · 风险分 = 100 × 0.8182 × 0.8409 = 68.80（对比：同条件查过全0 = 36.01，未查 = 42.35）
+
+② 机会分 = 49.79
+   · 资产规模 = ln(21)/ln(4001) = 0.3671；线索丰富度 = ln(151)/ln(1000) = 0.7263；可触达 = 1.0
+   · 机会分 = 100 × 0.3671^0.6 × 0.7263^0.3 × 1.0^0.1 = 49.79
+
+③ 周报排序综合分 = 0.6 × 68.80 + 0.4 × 49.79 = 61.20</div>
+
+<h3>3.4 关键问题改进现状</h3>
+<table>
+<tr><th style="width:24%">事项</th><th style="width:14%">状态</th><th style="width:62%">当前落地情况与后续空间</th></tr>
+<tr><td class="k">9.7 分平顶 &amp; 两分混用</td><td><span class="tag t-green">已解决</span></td><td>双分制 v2 已上线，风险分与机会分彻底拆开，对数压缩拉开区分度，不再扎堆同分。</td></tr>
+<tr><td class="k">司法三态倒挂 &amp; 缺项误判</td><td><span class="tag t-green">已解决</span></td><td>严格保证「查过全0 &lt; 未查 &lt; 有司法」；四项不齐不再误判零司法，周报负债列如实标「缺失」。</td></tr>
+<tr><td class="k">票交所金额与连续在榜月数</td><td><span class="tag t-amber">待优化 P1</span></td><td>目前仅区分「当期在榜 / 延迟披露」，后续可按逾期余额与连续在榜月数进一步拉开梯度。</td></tr>
+<tr><td class="k">集团行规模偏差</td><td><span class="tag t-amber">待优化 P2</span></td><td>目前集团司法仍按成员求和（靠「集团最多占 3 行」兜底），后续可改为取成员最高分 + 展示成员数。</td></tr>
+</table>
+
+<h2><span class="num">4</span>回测：如何证明系统有效</h2>
+
+<div class="cols">
+<div style="flex:1.12">
+<h3>4.1 核心指标（回测引擎已建成）</h3>
+<table>
+<tr><th></th><th>实际出事（02/03）</th><th>同期未出事</th></tr>
+<tr><td class="k">破产前被预警</td><td><b>命中 TP（真提前预警）</b></td><td><b>虚报 FP</b></td></tr>
+<tr><td class="k">破产前未预警</td><td><b>漏报 FN（入口漏 / 排序漏）</b></td><td>正确拒绝 TN</td></tr>
+</table>
+<div class="formula">召回率 = TP / (TP + FN)          漏了多少
+精确率 = TP / (TP + FP)          虚报多少
+提升度 = 精确率 / 基础破产率     ← 衡量系统比随机强几倍
+提前期 = median(裁定日 − 首次预警日)  ← 够不够提前介入</div>
+</div>
+<div style="flex:0.88">
+<h3>4.2 口径、防作弊与观察期</h3>
+<ul>
+  <li><b>主 / 辅标签分开算</b>：表02 破产受理（主，验案源价值）与 表03 吊销注销（辅，验风险识别）不混算。</li>
+  <li><b>严格防泄漏</b>：只用裁定日之前的表04 快照；时间戳倒挂自动剔除；快照时已破产/关闭判「事后匹配」不算真预警；按信用代码 + 名称双路对齐，更名不重复计数。</li>
+  <li><b>观察期与权重</b>：入池满 12 个月未出事才算严格负样本；当前 286 正样本<b>不做机器学习</b>，先算入口覆盖率与证据权重校准，1000+ 正样本再考虑模型。</li>
+</ul>
+</div>
+</div>
+
+<div class="okbox">
+<b>业务双验证原则：</b>「表02/03 + 表04」客观验证系统<b>抓得准不准、早不早、漏得多不多</b>（需持续攒 1~3 个月以上快照）；「每周 10 家名单的实际跟进转化」验证推出来的标的<b>值不值得做、能不能立项</b>。两条腿合起来才完整。
+</div>
+
+<h2><span class="num">5</span>周报呈现与推送（已定版，保持现状）</h2>
+
+<div class="cols">
+<div>
+<h3>5.1 入选与投递规则（定版不变）</h3>
+<table>
+<tr><td class="k" style="width:22%">入选方式</td><td>按综合分排序，<b>固定 10 行轮换</b>（7 在跟 + 3 新面孔 + 6 期软冷却 + 集团 ≤3 行）；不设 <code>S_min</code> 硬门槛</td></tr>
+<tr><td class="k">出稿与快照</td><td>每周四 16:00 出稿，发完立即用同一份冻结数据自动写表 04 快照</td></tr>
+<tr><td class="k">投递与幂等</td><td>仅灯泡私聊，<b>绝不自动发群</b>；飞书富文档 + 私聊摘要；同周幂等不重发</td></tr>
+</table>
+</div>
+<div>
+<h3>5.2 正文 6 大板块（已全部上线）</h3>
+<table>
+<tr><td class="k" style="width:26%">① 优先关注</td><td>本期必报，点明最该先看谁</td></tr>
+<tr><td class="k">② 名单变动</td><td>新进 / 移出点名，常驻不啰嗦</td></tr>
+<tr><td class="k">③ 速览 5 列表</td><td>企业/集团 · 违约证据 · 负债证据 · 资产线索 · 企查查（不单独印分数列；触达建议在下方逐家展开）</td></tr>
+<tr><td class="k">④ 观察区</td><td>零司法（四项全 0）、破产申请、存疑主体，不占主榜</td></tr>
+<tr><td class="k">⑤ 存量回挂</td><td>以前接触过的旧卷企业再度出险，已提至正文</td></tr>
+<tr><td class="k">⑥ 折叠附录</td><td>方法口径、Base 链接、查数进度、程序内跟踪、关闭与新信号</td></tr>
+</table>
+</div>
+</div>
+
+<div class="note">
+<b>对外表述红线：</b>对外不定性，不写「将破产 / 要爆雷」；仅陈述公开信号与程序状态；触达建议统一保留「<b>触达前必核程序现状</b>」。
+</div>
+
+<h2><span class="num">6</span>当前落地进度与下一步顺序</h2>
+<table>
+<tr><th style="width:9%">阶段</th><th style="width:27%">事项</th><th style="width:38%">验收标准</th><th style="width:26%">当前状态</th></tr>
+<tr>
+  <td class="k">已完成</td>
+  <td>双分制 v2 · 表04 自动快照 · 表03 归档闭环 · 查数层补 5 项可选字段 · 回测引擎</td>
+  <td>261 项自动化校验全通过；离线测试零误写；周报 6 板块定版运行</td>
+  <td><span class="tag t-green">已上线 / 已入库</span></td>
+</tr>
+<tr>
+  <td class="k">P0 当前</td>
+  <td>表01 补建 4 列；表02 补 3 列并完成 286 家分类；生产机只读验收</td>
+  <td>表01 信用代码/劳动争议等自动写入；得出表02 入口漏报 vs 排序漏报占比；确认归档积压与观察区变化</td>
+  <td><span class="tag t-blue">正在执行</span> 零风险</td>
+</tr>
+<tr>
+  <td class="k">P1 下步</td>
+  <td>表02（主）+ 表03（辅）直连接入回测；视需要细化票交所金额/连续月数</td>
+  <td>一键输出「提前预警成绩单 + 市场漏抓清单」；票交所头部进一步拉开梯度</td>
+  <td><span class="tag t-amber">待 P0 完成后启动</span></td>
+</tr>
+<tr>
+  <td class="k">P2 中期</td>
+  <td>集团改取最大值 + 成员数；拓展新入池源（月度票交所新榜 / 终本 / 破产网）</td>
+  <td>多成员集团不再垄断前排；突破 386 家存量池天花板，入口覆盖率提升</td>
+  <td><span class="tag t-amber">按业务节奏推进</span></td>
+</tr>
+<tr>
+  <td class="k">P3 长期</td>
+  <td>持续积累 6~12 个月表04 快照后执行首次真校准 + 结合团队跟进转化复盘</td>
+  <td>输出有统计意义的提升度、提前期与证据权重校准结果</td>
+  <td><span class="tag t-red">受观察期约束</span></td>
+</tr>
+</table>
+
+<div class="foot">
+<b>口径说明：</b>① 基准数据取自 2026-12-21~23 现状（表01=386 / 表02=286 / 表03=27+ / 表04按周追加），代码基线 <code>a79c7fc</code>。② 2026-11~12 之前裁定的旧破产案早于系统上线，归类为「早于系统上线」，不计入漏报。③ 本方案仅作系统设计与事务梳理，不构成法律意见；对外表述须经业务负责人复核。
+</div>
+
+</div>
+</body>
+</html>
