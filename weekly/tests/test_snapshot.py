@@ -603,6 +603,22 @@ class BacktestAndPointInTimeTests(unittest.TestCase):
         report = backtest.run_backtest(snapshots, [], top_k=20)
         self.assertEqual(report["cohort"]["universe_entities"], 1)
 
+    def test_renamed_entity_is_merged_using_event_name_uscc_pair(self):
+        """2026-12-23：旧快照只有旧名、新快照为新名+USCC、事件给出旧名+USCC → 只算一家。"""
+        detail = "综合75；窗口[可触达]；信号日2026-10-01；查核日2026-11-01"
+        snapshots = [
+            {"记录类型": "明细", "企业名": "旧名公司", "快照日期": "2026-11-01",
+             "风险分": 75.0, "排名": 1, "是否进周报名单": True, "构成明细": detail},
+            {"记录类型": "明细", "企业名": "新名公司", "统一社会信用代码": "915000001",
+             "快照日期": "2026-11-15", "风险分": 80.0, "排名": 1, "是否进周报名单": True,
+             "构成明细": detail.replace("2026-11-01", "2026-11-15")},
+        ]
+        events = [{"企业名": "旧名公司", "统一社会信用代码": "915000001",
+                   "破产事件日期": "2026-12-20", "事件类型": "破产审查"}]
+        report = backtest.run_backtest(snapshots, events, top_k=1)
+        self.assertEqual(report["cohort"]["universe_entities"], 1)
+        self.assertEqual(report["cohort"]["negatives"], 0)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -299,3 +299,17 @@
 2. 在生产机执行三项只读预检，重点验证 03 归档表 ID 与 04 观察区字段在线可用。
 3. 建立真实破产事件真值清单，用 `backtest.py` 跑首轮实盘回测，验证本轮精确率修复的实际影响幅度。
 4. 请业务确认 `--allow-second-batch` 是否保留；若保留，建议加显式二次确认与告警。
+
+---
+
+## Session 20261223-Antigravity-003（复核 WorkBuddy 第二轮修复）
+
+- **结论**：WorkBuddy 的 ISS-113~118 修复方向正确；复核发现并修复以下遗留：
+  1. 生产机/CI（有 `runtime.json`）上 `test_existing_batch_is_not_rewritten` 必挂 → 改为注入离线替身，彻底离线。
+  2. 归档闭环：`archive-plan` 在「企业已在 03」时提示下一步为 `archive-write`；无事可做时 `archive-write` 直接标 `archive_done`、`archive-purge` 重复调用为无操作；闸门在通知后重跑以删除响应为准；待归档家数按新建/待删并集去重。
+  3. 周报负债列：司法四项不全时缺项显示「缺失」，不再显示为 0 或「现存无执行中案件」。
+  4. 回测：名称→信用代码映射同时从事件清单学习，更名企业不再算成两家；同一代码多曾用名逐一比对。
+  5. 自动快照按当天 00:00 计衰减，与手动回补一致。
+  6. `consistency_check.py` 找不到调度配置时跳过而非判漂移。
+  7. 文档：更正 HANDOFF 中「收紧判据后观察区会增加」的反向表述（实际只会减少）；DATA_DICTIONARY 司法三态口径与代码对齐。
+- **验证**：query 64/64、weekly 177/177（0 跳过）、JS 18/18；带 runtime.json 的模拟生产环境下 weekly 全通过；consistency_check exit 0。

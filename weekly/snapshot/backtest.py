@@ -275,8 +275,9 @@ def run_backtest(
 
     # 名称→USCC 的映射来自「两者都齐全」的快照行；用于把只有名称的旧行
     # 归并到同一实体，避免同一家企业在分母里被重复计数。
+    # 2026-12-23：事件清单同样提供「名称+USCC」对照（常见于更名企业），一并学习。
     name_to_uscc: dict[str, str] = {}
-    for row in detail_rows:
+    for row in list(detail_rows) + list(events_list):
         keys = entity_keys(row)
         name = next((k for k in keys if k.startswith("NAME:")), "")
         uscc = next((k for k in keys if k.startswith("USCC:")), "")
@@ -311,8 +312,8 @@ def run_backtest(
     def _is_positive(entity_id: str) -> bool:
         if entity_id in pos_ids or entity_id in pos_keys:
             return True
-        name = next((n for n, u in name_to_uscc.items() if u == entity_id), "")
-        return bool(name) and name in pos_keys
+        # 同一 USCC 可能对应多个曾用名，逐一检查。
+        return any(u == entity_id and n in pos_keys for n, u in name_to_uscc.items())
 
     neg_entities = {k: v for k, v in all_entities.items() if not _is_positive(k)}
     true_early = [r for r in results if r["outcome"] == "true_early_warning"]

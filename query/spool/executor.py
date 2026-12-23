@@ -732,7 +732,13 @@ def archive_plan_command(
         )
         write_json(store.run_dir / "archive_plan.json", plan)
         if not plan["creates"]:
-            return {"ok": True, "count": 0, "plan": plan, "next": None}
+            # 2026-12-23：企业已在 03 但 01 仍需删除时，下一步仍是 archive-write（推进状态）→ purge。
+            return {
+                "ok": True,
+                "count": 0,
+                "plan": plan,
+                "next": "archive-write" if plan.get("deletes") else None,
+            }
         return {"ok": True, "count": plan["count"], "plan": plan, "next": "archive-write"}
 
 
@@ -768,7 +774,15 @@ def archive_write_command(
                     "skipped": len(plan.get("skipped") or []),
                     "next": "archive-purge",
                 }
-            return {"ok": True, "created": 0, "skipped": len(plan.get("skipped") or [])}
+            # 2026-12-23：既无新建也无待删（如 01 记录已被人工删除）→ 归档已无事可做，
+            # 直接标记 archive_done，避免编排器随后调用 archive-purge 因状态不符报错。
+            store.set_state("archive_done", archived=0)
+            return {
+                "ok": True,
+                "created": 0,
+                "skipped": len(plan.get("skipped") or []),
+                "next": None,
+            }
         store.set_state("archiving")
         payload = build_create_payload(plan)
         response = invoke(
@@ -843,6 +857,9 @@ def archive_purge_command(
     store = RunStore(workdir, run_id)
     with store.operation():
         manifest = store.manifest()
+        if manifest["state"] == "archive_done":
+            # 2026-12-23：已闭环（含无事可删）时重复调用为无操作，不报错。
+            return {"ok": True, "deleted": 0, "names": [], "note": "归档已完成，无需删除"}
         if manifest["state"] != "archived":
             raise StateError(f"archive-purge requires archived state, got {manifest['state']}")
         plan = read_json(store.run_dir / "archive_plan.json")
@@ -1123,6 +1140,10 @@ def _archive_gate_for(store: RunStore) -> dict[str, Any]:
     """
     state = store.manifest()["state"]
     if state == "archive_done":
+        return {"status": "done", "pending": 0, "message": "归档已完成"}
+    # 2026-12-23：notify 成功后状态会变为 notified；此后重跑时，只要 01 删除已真实执行过
+    # （本地有删除响应），就应判 done，不能回落到 plan 误判 pending。
+    if (store.run_dir / "archive_delete_response.json").exists():
         return {"status": "done", "pending": 0, "message": "归档已完成"}
     if state == "archived":
         # 2026-12-23 修复：archived 只代表「03 已建好」，01 尚未删除。

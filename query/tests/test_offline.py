@@ -988,6 +988,42 @@ class ArchiveTests(OfflineCase):
         self.assertTrue(result["sent"])
         self.assertEqual(result.get("archive_gate", {}).get("status", "done"), "done")
 
+    def test_reused_archive_full_flow_deletes_pool_row_and_rerun_notify_is_clean(self):
+        """2026-12-23：企业已在 03 时，plan→write→purge 必须删掉 01，且通知重跑不误拦。"""
+        fake, rid = self.archive_setup(run_id="reuse-flow")
+        fake.archive.append({"record_id": "recARCHIVEOLD02", "fields": {
+            "债务人": "退市离线有限公司", "出池原因": "注销"}})
+        plan = archive_plan_command(self.tmp, "reuse-flow", runner=fake)
+        self.assertEqual(plan["next"], "archive-write")
+        archive_write_command(self.tmp, "reuse-flow", live=True, runner=fake)
+        purged = archive_purge_command(self.tmp, "reuse-flow", live=True, runner=fake)
+        self.assertEqual(purged["deleted"], 1)
+        self.assertEqual(fake.creates, [], "已在 03 的企业不得重复建档")
+        self.assertTrue(notify_command(self.tmp, "reuse-flow", live=True, runner=fake)["sent"])
+        again = notify_command(self.tmp, "reuse-flow", dry_run=True, runner=fake)
+        self.assertEqual(again["archive_gate"]["status"], "done")
+
+    def test_purge_is_noop_after_archive_done(self):
+        fake, rid = self.archive_setup(run_id="purge-twice")
+        archive_plan_command(self.tmp, "purge-twice", runner=fake)
+        archive_write_command(self.tmp, "purge-twice", live=True, runner=fake)
+        archive_purge_command(self.tmp, "purge-twice", live=True, runner=fake)
+        second = archive_purge_command(self.tmp, "purge-twice", live=True, runner=fake)
+        self.assertTrue(second["ok"])
+        self.assertEqual(second["deleted"], 0)
+
+    def test_archive_gate_counts_union_of_creates_and_reused_deletes(self):
+        plan = {
+            "creates": [{"rid": "rec1", "name": "新建甲"}],
+            "deletes": [
+                {"rid": "rec1", "name": "新建甲"},
+                {"rid": "rec2", "name": "复用乙", "reused_archive": True},
+            ],
+            "skipped": [{"rid": "rec2", "name": "复用乙", "reason": "already_in_archive"}],
+        }
+        gate = archive_gate(plan)
+        self.assertEqual(gate["pending"], 2)
+        self.assertIn("复用乙", gate["message"])
 
 class AuditRegressionTests(OfflineCase):
     def test_archive_table_id_is_distinct_and_from_runtime(self):

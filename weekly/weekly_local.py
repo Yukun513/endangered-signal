@@ -1048,13 +1048,21 @@ def judicial_debt_text(record: dict[str, Any]) -> str:
     （华姿 执29/终144/失29/限218），分数也确实由真实数据支撑，只是这一列渲染错了。
     """
     if has_judicial_numbers(record):
-        counts = judicial_counts(record)
-        if not any(counts.values()):
-            return "现存无执行中案件"
-        return (
-            f"现存：被执行{counts['executed']}/终本{counts['finished']}"
-            f"/失信{counts['dishonest']}/限高{counts['limited']}"
-        )
+        # 2026-12-23：四项不齐时缺项显示「缺失」，不得把没查清渲染成 0 或「无案件」。
+        if judicial_item_count(record) == len(JUDICIAL_COUNT_KEYS):
+            counts = judicial_counts(record)
+            if not any(counts.values()):
+                return "现存无执行中案件"
+            return (
+                f"现存：被执行{counts['executed']}/终本{counts['finished']}"
+                f"/失信{counts['dishonest']}/限高{counts['limited']}"
+            )
+        raw = text(record.get("司法标签"))
+        parts = []
+        for label, key in (("被执行", "执"), ("终本", "终"), ("失信", "失"), ("限高", "限")):
+            match = re.search(rf"{key}{JUDICIAL_SEP}(\d+)", raw)
+            parts.append(f"{label}{match.group(1) if match else '缺失'}")
+        return "现存：" + "/".join(parts) + "（部分待复核）"
     for segment in reversed(re.split(r"[｜|]", text(record.get("跟进记录")))):
         match = re.search(r"执(\d+)/终(\d+)/失(\d+)/限(\d+)", segment)
         if match:
@@ -3521,6 +3529,8 @@ def _snapshot_after_send(
             return {"ok": False, "error": "01 表为空且无冻结输入"}
         lineup, issue = _lineup_from_ledger(ledger)
         watch = _watch_from_ledger(ledger)
+        # 2026-12-23：与 snapshot/run.py 统一取当天 00:00 CST，避免自动快照比手动回补多衰减一天。
+        as_of = snap_core.parse_as_of(as_of.date().isoformat())
         scored = snap_core.rank_all([snap_core.score_one(r, as_of) for r in rows])
         records_out = (
             snap_core.build_detail_records(

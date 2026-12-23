@@ -976,10 +976,13 @@ def archive_gate(plan: Optional[dict[str, Any]]) -> dict[str, Any]:
     if not creates and not skipped and not deletes:
         return {"status": "clean", "pending": 0, "message": "本批无注销/吊销"}
     if creates or deletes:
-        names = "、".join(
-            (c.get("name") or c.get("rid", "?")) for c in (creates or deletes)[:5]
-        )
-        total = len(creates) + (len(deletes) if not creates else 0)
+        # 2026-12-23：按 rid 并集去重计数，混合「新建 + 复用已归档」时不漏算。
+        merged: dict[str, dict[str, Any]] = {}
+        for c in list(creates) + list(deletes):
+            merged.setdefault(str(c.get("rid") or c.get("name")), c)
+        items = list(merged.values())
+        names = "、".join((c.get("name") or c.get("rid", "?")) for c in items[:5])
+        total = len(items)
         more = f" 等{total}家" if total > 5 else ""
         return {
             "status": "pending",

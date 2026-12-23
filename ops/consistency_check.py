@@ -99,7 +99,12 @@ def main() -> int:
     print(f"[机器事实] 查数 RRULE = {raw.splitlines()[-1] if raw else '(未找到)'} → 语义: {cadence}")
 
     claims = doc_claims()
-    mismatched = [(f, i, t, c) for f, i, t, c in claims if c != cadence]
+    if cadence == "missing":
+        # 2026-12-23：本机没有调度配置（如 CI/Linux），无法取得机器事实，只能跳过，不能判漂移。
+        print(f"[跳过] 未找到调度配置 {SCHEDULE_JSON}，本次未核对查数节奏（不等于一致）")
+        mismatched = []
+    else:
+        mismatched = [(f, i, t, c) for f, i, t, c in claims if c != cadence]
     if mismatched:
         failures.append(
             f"{len(mismatched)} 处文档声称的查数节奏与 RRULE({cadence}) 不一致："
@@ -107,7 +112,7 @@ def main() -> int:
         )
         for f, i, t, _ in mismatched:
             print(f"  ⚠ {f}:{i}  {t}")
-    else:
+    elif cadence != "missing":
         print(f"[一致] 文档节奏声明与 RRULE 相符（{len(claims)} 处）")
 
     leaks = token_leaks()

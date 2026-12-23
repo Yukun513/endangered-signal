@@ -1220,6 +1220,17 @@ class ZeroJudicialGateTests(unittest.TestCase):
         self.assertTrue(wl.has_judicial_signal(rec))
         self.assertFalse(wl.is_known_zero_judicial(rec))
 
+    def test_debt_column_shows_missing_items_instead_of_zero(self):
+        """2026-12-23：周报负债列不得把没查清的项显示成 0 或「无案件」。"""
+        zero_part = self._record("半查有限公司", 司法标签="执x0；终缺失；失缺失；限缺失")
+        self.assertNotEqual(wl.judicial_debt_text(zero_part), "现存无执行中案件")
+        self.assertIn("终本缺失", wl.judicial_debt_text(zero_part))
+        some = self._record("半查有案有限公司", 司法标签="执x8；终缺失；失缺失；限缺失")
+        self.assertIn("被执行8", wl.judicial_debt_text(some))
+        self.assertIn("失信缺失", wl.judicial_debt_text(some))
+        full = self._record("全零有限公司", 司法标签="执x0；终x0；失x0；限x0")
+        self.assertEqual(wl.judicial_debt_text(full), "现存无执行中案件")
+
     def test_any_judicial_signal_passes_the_gate(self):
         for tags in ("执x1；终x0；失x0；限x0", "执x0；终x0；失x1；限x0", "执x0；终x0；失x0；限x1"):
             rec = self._record("有司法有限公司", 司法标签=tags)
@@ -1942,15 +1953,19 @@ class SnapshotHookTests(unittest.TestCase):
         """批次 20261221 已写过：应跳过而不是重建。"""
         import datetime as dt
 
-        from snapshot import writer as _snap_writer
-        if _snap_writer.BASE_TOKEN == "__RUNTIME_CONFIG_MISSING__":
-            # 公开版无真实 Base 配置；此用例的幂等判定依赖实时表04，联网场景下才可跑
-            raise unittest.SkipTest("需要真实 Base 配置（依赖实时表04 批次）")
+        from snapshot import writer as _snap_writer  # noqa: F401  保留导入以验证模块可加载
+        # 2026-12-23：改为注入「已含该批次」的离线替身。原先依赖真实表 04，
+        # 在配有 runtime.json 的生产机/CI 上会被离线守卫替换成空替身而必挂。
+        fake = OfflineSnapshotWriter()
+        fake.batches.add("20261221")
         ledger = {"report_kind": "weekly_report", "issue_date": "2026-12-21", "list_keys": ["甲"]}
-        got = wl._snapshot_after_send(dt.datetime(2026, 12, 21, 16, 0), ledger, adhoc=False)
+        got = wl._snapshot_after_send(
+            dt.datetime(2026, 12, 21, 16, 0), ledger, adhoc=False, writer_module=fake
+        )
         self.assertTrue(got.get("ok"))
         self.assertEqual(got.get("batch"), "20261221")
         self.assertIn("已存在", got.get("skipped", ""))
+        self.assertEqual(fake.created, [])
 
     def test_failure_never_raises(self):
         """模拟读表故障：必须返回 ok=False，而不是把异常抛给周报。"""
