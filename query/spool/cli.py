@@ -36,7 +36,7 @@ from .executor import (
 )
 from .lark_cli import LarkEnvelopeError, LarkProcessError, SafetyError
 
-DEFAULT_WORKDIR = Path(r"D:\qcc-work\signal-automation\query")
+DEFAULT_WORKDIR = Path(__file__).resolve().parents[1]
 
 
 def parser() -> argparse.ArgumentParser:

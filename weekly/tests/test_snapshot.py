@@ -330,6 +330,17 @@ class DeclaredFieldTests(unittest.TestCase):
         self.assertEqual(bad[0]["字段"], 12.0)
         self.assertEqual(bad[0]["明细"], 10)
 
+    def test_group_member_is_marked_when_group_key_in_lineup(self):
+        member = row("重庆百盐实业有限公司")
+        member["集团归属"] = "白盐系"
+        other = row("独立企业有限公司")
+        other["集团归属"] = "独立企业"
+        items = core.rank_all([core.score_one(member, AS_OF), core.score_one(other, AS_OF)])
+        recs = core.build_detail_records(items, batch="20261222", as_of=AS_OF, lineup_names={"白盐系"})
+        marked = {r["企业名"]: r["是否进周报名单"] for r in recs}
+        self.assertTrue(marked["重庆百盐实业有限公司"])
+        self.assertFalse(marked["独立企业有限公司"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

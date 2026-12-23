@@ -26,7 +26,7 @@ BATCH_LIMIT = 20
 
 # 03·归档（已出池）。2026-12-21 用户定版：查数过程中查出注销/吊销，主体资格已灭失、
 # 窗口关闭不再深查，就从 01 主表移出并归档到本表；01 只留仍在窗口期内可触达的企业。
-ARCHIVE_TABLE_ID = "__TABLE_ARCHIVE_REMOVED__"
+ARCHIVE_TABLE_ID = _RT["tbl_archive"]
 ARCHIVE_REASONS = ("注销", "吊销", "已破产", "其他")
 # 只有这两种"主体资格灭失"自动出池；「已破产」由人工按需填写（02 台账口径已取消搬运）。
 OUT_POOL_STATUSES = ("注销", "吊销")
@@ -534,9 +534,9 @@ def append_followup(old: str, entry: str, run_id: str) -> str:
     return (old.rstrip() + "\n" if old.strip() else "") + entry
 
 
-def _review_only_fields(mmdd: str) -> dict[str, Any]:
+def _review_only_fields(check_date: str) -> dict[str, Any]:
     # Do not erase previously known clues/value/status on an unresolved identity.
-    return {"查核日期": mmdd}
+    return {"查核日期": check_date}
 
 
 def normalize_entry(
@@ -547,9 +547,11 @@ def normalize_entry(
     mmdd: str,
     status_options: set[str],
     optional_fields: set[str] | None = None,
+    date_iso: Optional[str] = None,
 ) -> dict[str, Any]:
     if result.get("fatal") or result.get("__batch3Fatal"):
         raise QccDataError(str(result.get("fatal") or result.get("__batch3Fatal")))
+    check_date = date_iso or mmdd
     name = item["name"]
     old_note = item.get("existing_followup") or ""
     reasons: list[str] = []
@@ -584,7 +586,7 @@ def normalize_entry(
             text = f"主体未精确绑定（{reason}），待人工复核"
         else:
             text = "无企业全名+keyNo精确绑定，待人工复核"
-        fields = _review_only_fields(mmdd)
+        fields = _review_only_fields(check_date)
         entry = f"{mmdd}复核(DSH)：{text}。 [run:{run_id}]"
         fields["跟进记录"] = append_followup(old_note, entry, run_id)
         meta.update({"review_reason": reason or "identity_unresolved", "candidates": result.get("cands")})
@@ -596,7 +598,7 @@ def normalize_entry(
     if firm_name != name:
         mapping = result.get("name_mapping") or {}
         new_name = firm_name or mapping.get("new_name") or "未知"
-        fields = _review_only_fields(mmdd)
+        fields = _review_only_fields(check_date)
         entry = (
             f"{mmdd}复核(DSH)：更名/主体不一致待人工复核：{name} → {new_name}；"
             f"原名是曾用名，不自动绑定。 [run:{run_id}]"
@@ -690,7 +692,7 @@ def normalize_entry(
             "财产线索数": clue_value,
             "预估价值(亿)": estimate["value"],
             "价值档": tier,
-            "查核日期": mmdd,
+            "查核日期": check_date,
             "司法标签": judicial,
         }
     )
@@ -755,6 +757,7 @@ def make_payload(
     run_id: str,
     mmdd: str,
     schema_fields: list[dict[str, Any]],
+    date_iso: Optional[str] = None,
 ) -> tuple[dict[str, Any], dict[str, Any]]:
     by_name = validate_schema(schema_fields)
     if len(batch) > BATCH_LIMIT:
@@ -797,6 +800,7 @@ def make_payload(
             mmdd=mmdd,
             status_options=status_options,
             optional_fields=optional_present,
+            date_iso=date_iso,
         )
         fields = normalized["fields"]
         unknown = set(fields) - WRITE_WHITELIST
@@ -810,6 +814,7 @@ def make_payload(
         "schema_version": 1,
         "run_id": run_id,
         "run_date_mmdd": mmdd,
+        "run_date_iso": date_iso or mmdd,
         "batch_count": len(batch),
         "completed_count": sum(row["completed"] for row in preview_rows),
         "review_count": sum(row["review"] for row in preview_rows),
@@ -905,7 +910,8 @@ def prewrite_conflicts(
 def build_summary(preview: dict[str, Any], selection: dict[str, Any], *, archived: int = 0) -> str:
     rows = preview["rows"]
     risk = [r for r in rows if r.get("risk") and any((r["risk"].get(k) or 0) > 0 for k in ("zx", "zhong", "shi", "xian"))]
-    weight = {"xian": 1000, "shi": 500, "zx": 100, "zhong": 10}
+    # 与双分制司法严重度同口径：失信/终本最重（直接指向无力清偿），被执行次之，限高为伴生衍生措施权重最低。
+    weight = {"shi": 3.0, "zhong": 2.5, "zx": 1.5, "xian": 0.5}
     risk.sort(key=lambda r: -sum((r["risk"].get(k) or 0) * w for k, w in weight.items()))
     top = "、".join(r["name"] for r in risk[:3]) or "无"
     closed = sum(r.get("status") in ("注销", "吊销") for r in rows)

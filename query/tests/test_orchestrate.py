@@ -59,6 +59,7 @@ class ArchiveGateTests(unittest.TestCase):
     def test_other_stages_do_not_trigger_archive_retry(self):
         self.assertFalse(orch.is_archive_gate_block("write-rest", "归档 失败了也照样直接 fail"))
         self.assertFalse(orch.is_archive_gate_block("notify", "lark 非零退出"))
+        self.assertFalse(orch.is_archive_gate_block("notify", "发送超时：本批注销/吊销0家"))
 
 
 if __name__ == "__main__":

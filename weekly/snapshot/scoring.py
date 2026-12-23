@@ -51,10 +51,12 @@ CST = timezone(timedelta(hours=8))
 # 一、常量表
 # ============================================================
 
-# 司法严重度权重：终本=已确无财产可执行（最接近无力清偿）
-#               失信=主观逃债
-#               限高=消费受限，多为前两者伴生
-J_W = {"执": 1.0, "终": 2.0, "失": 3.0, "限": 1.5}
+# 司法严重度权重（与破产预重整法定破产原因对齐）：
+#   失信(3.0) = 恶意违约/信用破产，金融抽贷加速
+#   终本(2.5) = 法院查明无可供执行财产或暂难变现，直接指向「明显缺乏清偿能力」
+#   被执行(1.5) = 进入强制执行但尚未完全变现，是预重整最关键的提前介入窗口
+#   限高(0.5) = 一案一限高的伴生衍生措施，权重最低避免与执/终重复计分
+J_W = {"执": 1.5, "终": 2.5, "失": 3.0, "限": 0.5}
 
 # 来源可信度：信息含量决定基础分
 SRC_BASE = {
@@ -90,6 +92,7 @@ W_OPP = 0.4
 
 def parse_judicial(text):
     """'执x3；终x45；失x19；限x168' -> {'执':3,'终':45,'失':19,'限':168}
+    同时兼容半角 x、大写 X 与全角 ×（与周报层口径一致）。
     无任何计数返回 None（未查），全 0 返回 {'执':0,...}（查过为零）。
     """
     if not text:
@@ -97,7 +100,7 @@ def parse_judicial(text):
     found = False
     d = {}
     for k in ("执", "终", "失", "限"):
-        m = re.search(k + r"x(\d+)", str(text))
+        m = re.search(k + r"[xX×](\d+)", str(text))
         if m:
             d[k] = int(m.group(1))
             found = True
@@ -106,13 +109,14 @@ def parse_judicial(text):
 
 def classify_source(row):
     """从 信号源 + 信号明细 判定来源类型。
-    注意「未披露」是票交所月榜当期在榜的标记，不是「查不到」。
+    注意「未披露」是票交所月榜当期在榜的标记，不是「查不到」；
+    不含「未披露」字样的当期票交所持续逾期/在榜记录同样归入「票交所·当期在榜」。
     """
     s = str(row.get("信号源") or "")
     d = str(row.get("信号明细") or "")
     if "延迟披露" in d or "延迟披露" in s:
         return "票交所·延迟披露"
-    if "未披露" in d:
+    if "未披露" in d or "票交所" in s or "票交所" in d:
         return "票交所·当期在榜"
     if "母集团" in d or "族群" in d:
         return "集团母体风险"
@@ -203,24 +207,53 @@ def declared_mismatch(rows):
     return bad
 
 
-def days_since(row, as_of):
-    """距信号日期的天数。优先 信号日期，退化到 查核日期。"""
-    v = row.get("信号日期")
-    if v:
+def _parse_dt(value, as_of):
+    """容错解析 Base 日期（ISO 含/不含时区、毫秒时间戳、YYYY-MM-DD、MM-DD）。"""
+    if isinstance(value, list):
+        value = value[0] if value else None
+    if value is None or value == "":
+        return None
+    if isinstance(value, (int, float)) and not isinstance(value, bool):
+        secs = value / 1000.0 if abs(value) > 10_000_000_000 else float(value)
         try:
-            dt = datetime.fromisoformat(str(v).replace("Z", "+00:00"))
-            return max(0, (as_of - dt).days)
-        except Exception:
-            pass
-    m = re.search(r"(\d{2})-(\d{2})$", str(row.get("查核日期") or ""))
-    if m:
+            return datetime.fromtimestamp(secs, tz=CST)
+        except (OverflowError, OSError, ValueError):
+            return None
+    raw = str(value).strip()
+    if not raw:
+        return None
+    m_full = re.match(r"^(\d{4})-(\d{2})-(\d{2})$", raw)
+    if m_full:
         try:
-            dt = datetime(as_of.year, int(m.group(1)), int(m.group(2)), tzinfo=CST)
+            return datetime(int(m_full.group(1)), int(m_full.group(2)), int(m_full.group(3)), tzinfo=CST)
+        except ValueError:
+            return None
+    try:
+        dt = datetime.fromisoformat(raw.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=CST)
+        return dt
+    except ValueError:
+        pass
+    m_short = re.search(r"(?<!\d)(\d{2})-(\d{2})$", raw)
+    if m_short:
+        try:
+            dt = datetime(as_of.year, int(m_short.group(1)), int(m_short.group(2)), tzinfo=CST)
             if dt > as_of:
                 dt = dt.replace(year=as_of.year - 1)
-            return max(0, (as_of - dt).days)
-        except Exception:
-            pass
+            return dt
+        except ValueError:
+            return None
+    return None
+
+
+def days_since(row, as_of):
+    """距信号日期的天数。优先 信号日期，退化到 查核日期（支持完整 YYYY-MM-DD 与 MM-DD）。"""
+    ref_as_of = as_of if as_of.tzinfo is not None else as_of.replace(tzinfo=CST)
+    for field in ("信号日期", "查核日期"):
+        dt = _parse_dt(row.get(field), ref_as_of)
+        if dt is not None:
+            return max(0, (ref_as_of - dt).days)
     return 365
 
 
@@ -384,23 +417,41 @@ def _log_norm(x, cap):
     return min(1.0, math.log1p(x) / math.log1p(cap))
 
 
+# 司法三态映射地板：保证「查过全0(0.12) < 未查(0.18) < 任意有司法记录(0.25+0.75·js)」严格单调，
+# 彻底消除旧公式中「未查(0.627) > 查过全0(0.557) > 执x5终x2(0.612)」的业务倒挂。
+JUDICIAL_FLOOR_ZERO = 0.12
+JUDICIAL_FLOOR_UNKNOWN = 0.18
+JUDICIAL_ACTIVE_FLOOR = 0.25
+
+
+def _effective_estimate(row):
+    """取用于机会分计算的预估价值(亿)。
+    对历史遗留的免费页封顶值（>=1000 亿且备注含页面/9999）按 T1 过线值 10 亿保守处理，
+    与 weekly_local.estimate_for_sort 及附录F 口径完全一致。
+    """
+    val = _num(row, "预估价值(亿)")
+    if val is None or val < 0:
+        return None
+    if val >= 1000:
+        notes = str(row.get("历史备注") or "") + str(row.get("跟进记录") or "")
+        if "页面" in notes or "9999" in notes:
+            return 10.0
+    return val
+
+
 # ============================================================
 # 三、风险分
 # ============================================================
 
 def risk_score(row, as_of):
-    """风险分 0~100 —— 判「它会不会倒」
+    """风险分 0~100 —— 判「它会不会倒」（与机会分严格正交，不混入财产线索数）
 
-    结构：风险分 = 100 × 证据强度 × 新鲜度
+    结构：风险分 = 100 × (base^0.60 × js_eff^0.40) × 新鲜度
 
-    证据强度分三态（几何平均，非加法）：
-      司法=None（未查） : base^0.70 × (0.10+0.90·密度)^0.30 × 0.75
-      司法=0（查过无）  : base^0.65 × 0.12^0.25 × (0.15+0.85·密度)^0.10
-      司法>0（有记录）  : base^0.55 × js^0.35 × (0.15+0.85·密度)^0.10
-
-    为什么零司法仍保留 0.12 地板而不是归零：
-    票交所在榜本身是真实违约证据，不能因「没有司法记录」就抹掉；
-    但地板值把它的上限压到有司法企业之下（实测 53.7 vs 55.7→调整后差距拉开）。
+    司法三态统一映射到 js_eff（保证严格单调、无倒挂）：
+      司法=0（查过无记录）: js_eff = 0.12（保留票交所在榜违约证据地板，压在有司法之下）
+      司法=None（未查）   : js_eff = 0.18（未核实不确定性，高于已证实无诉讼、低于任意有司法）
+      司法>0（有记录）    : js_eff = 0.25 + 0.75 × log_norm(raw_j, 3000) ∈ (0.25, 1.0]
     """
     src = classify_source(row)
     base = SRC_BASE.get(src, 0.5)
@@ -409,18 +460,14 @@ def risk_score(row, as_of):
     raw_j = sum(j.get(k, 0) * w for k, w in J_W.items()) if j else 0
     js = None if j is None else _log_norm(raw_j, JUDICIAL_CAP)
 
-    clues = row.get("财产线索数")
-    if isinstance(clues, (int, float)) and clues > 0:
-        dens = _log_norm(min(clues, CLUE_CAP), CLUE_CAP)
-    else:
-        dens = 0.0
-
     if js is None:
-        core = (base ** 0.70) * ((0.10 + 0.90 * dens) ** 0.30) * 0.75
+        js_eff = JUDICIAL_FLOOR_UNKNOWN
     elif js == 0.0:
-        core = (base ** 0.65) * (0.12 ** 0.25) * ((0.15 + 0.85 * dens) ** 0.10)
+        js_eff = JUDICIAL_FLOOR_ZERO
     else:
-        core = (base ** 0.55) * (js ** 0.35) * ((0.15 + 0.85 * dens) ** 0.10)
+        js_eff = JUDICIAL_ACTIVE_FLOOR + (1.0 - JUDICIAL_ACTIVE_FLOOR) * js
+
+    core = (base ** 0.60) * (js_eff ** 0.40)
 
     # 半衰期：交叉命中时延长（见二·六节），否则按来源分档。
     fresh = 0.5 ** (days_since(row, as_of) / halflife_for(row, src))
@@ -441,18 +488,19 @@ def opp_score(row, as_of):
 
     资产规模对数压缩：1亿=0.12 / 10亿=0.29 / 100亿=0.56 / 1000亿=0.83
     口径说明：预估价值是「名下财产线索的评估值」，不是净资产，
-             更不是可回收金额，只做相对比较，不可当债权保障。
+             更不是可回收金额，只做相对比较，不可当债权保障；
+             免费页 9999+ 亿等封顶口径保守压到 10 亿参与计算。
     """
-    val = row.get("预估价值(亿)")
-    if isinstance(val, (int, float)) and val > 0:
+    val = _effective_estimate(row)
+    if val is not None and val > 0:
         av = _log_norm(val, VALUE_CAP)
     elif val == 0:
         av = 0.0
     else:
         av = None
 
-    clues = row.get("财产线索数")
-    if isinstance(clues, (int, float)) and clues > 0:
+    clues = _num(row, "财产线索数")
+    if clues is not None and clues > 0:
         cv = _log_norm(min(clues, CLUE_CAP), CLUE_CAP)
     elif clues == 0:
         cv = 0.0

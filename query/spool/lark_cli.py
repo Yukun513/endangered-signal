@@ -16,7 +16,7 @@ from typing import Any, Callable, Optional, Sequence
 
 PROFILE = "claude-app"
 IDENTITY = "bot"
-from .runtime import runtime_config
+from .runtime import is_placeholder, runtime_config
 
 _RT = runtime_config()
 BASE_READS = {
@@ -43,7 +43,7 @@ NATIVE_RECORDS_PATH = (
 
 def _require_real_config() -> None:
     """占位配置（state/runtime.json 缺失）时拒绝任何真实调用，fail-closed。"""
-    if any(v == "__RUNTIME_CONFIG_MISSING__" for v in _RT.values()):
+    if any(is_placeholder(v) for v in _RT.values()):
         raise SafetyError(
             "state/runtime.json 未配置：本仓库不含真实 token。"
             "复制 runtime.example.json 为 state/runtime.json 并填入你的 Base 信息。"

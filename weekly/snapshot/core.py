@@ -179,6 +179,7 @@ def score_one(row: dict[str, Any], as_of: dt.datetime) -> dict[str, Any]:
 
     return {
         "name": name,
+        "group": cell(row.get("集团归属")),
         "rid": row.get("_rid"),
         "risk": risk,
         "opp": opp,
@@ -219,6 +220,19 @@ def summarize(scored: list[dict[str, Any]]) -> dict[str, Any]:
 # 组装写入记录
 # ---------------------------------------------------------------------------
 
+def _in_lineup(item: dict[str, Any], lineup: set[str]) -> bool:
+    if item["name"] in lineup:
+        return True
+    group = str(item.get("group") or "").strip()
+    if not group:
+        return False
+    # 周报名单里集团行用「白盐系」这类集团名占位，成员的「集团归属」含该标识即视同上榜。
+    return any(
+        key == group or (key.endswith("系") and key[:-1] and key[:-1] in group)
+        for key in lineup
+    )
+
+
 def build_detail_records(
     scored: list[dict[str, Any]],
     *,
@@ -242,7 +256,7 @@ def build_detail_records(
             "机会分": round(item["opp"], 2),
             "排名": item["rank"],
             "构成明细": item["detail"],
-            "是否进周报名单": item["name"] in lineup,
+            "是否进周报名单": _in_lineup(item, lineup),
             "是否在观察区": item["name"] in watch,
         }
         if item["days"] is not None:

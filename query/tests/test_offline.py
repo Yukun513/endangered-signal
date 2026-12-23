@@ -989,6 +989,57 @@ class ArchiveTests(OfflineCase):
         self.assertEqual(result.get("archive_gate", {}).get("status", "done"), "done")
 
 
+class AuditRegressionTests(OfflineCase):
+    def test_archive_table_id_is_distinct_and_from_runtime(self):
+        from spool import core as _core
+
+        self.assertNotEqual(_core.ARCHIVE_TABLE_ID, "__TABLE_ARCHIVE_REMOVED__")
+        self.assertNotEqual(_core.ARCHIVE_TABLE_ID, _core.TABLE_ID)
+
+    def test_normalize_command_writes_full_iso_check_date_and_mmdd_note(self):
+        source = load(FIX / "results" / "r21.json")
+        rid = rec_id(21)
+        source["rid"] = rid
+        records = [record(21, source["name"], note="旧备注")]
+        self.prepare(records, [source], run_id="iso-date-case")
+        payload = read_json(self.tmp / "runs" / "iso-date-case" / "payload.json")
+        fields = payload["update_records"][rid]
+        self.assertEqual(fields["查核日期"], "2026-11-26")
+        self.assertIn("11-26查核(DSH)", fields["跟进记录"])
+
+    def test_build_summary_weights_dishonest_and_terminated_above_limited(self):
+        from spool.core import build_summary
+
+        preview = {
+            "run_id": "r-rank",
+            "batch_count": 2,
+            "completed_count": 2,
+            "review_count": 0,
+            "rows": [
+                {"name": "只限高公司", "status": "存续", "risk": {"zx": 0, "zhong": 0, "shi": 0, "xian": 4}},
+                {"name": "失信终本公司", "status": "存续", "risk": {"zx": 0, "zhong": 2, "shi": 2, "xian": 0}},
+            ],
+        }
+        summary = build_summary(preview, {"total_records": 2, "completed_records": 2})
+        self.assertIn("风险Top：失信终本公司、只限高公司", summary)
+
+    def test_get_current_tolerate_missing_catches_lark_process_error(self):
+        from spool.executor import RunStore, _get_current
+
+        store = RunStore(self.tmp, "missing-proc")
+        store.run_dir.mkdir(parents=True, exist_ok=True)
+        failing = lambda argv: types.SimpleNamespace(returncode=1, stdout="", stderr="record deleted")
+        got = _get_current(
+            store,
+            [{"rid": rec_id(1), "name": "已删企业"}],
+            dry_run=False,
+            runner=failing,
+            executable=None,
+            tolerate_missing=True,
+        )
+        self.assertIsNone(got[rec_id(1)])
+
+
 def archive_fields_envelope_names():
     return [f["name"] for f in archive_fields_envelope()["data"]["fields"]]
 

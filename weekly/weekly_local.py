@@ -388,8 +388,9 @@ def in_target_region(record: dict[str, Any]) -> bool:
     """
     name = rec_name(record) or ""
 
-    # 分公司：取「分公司」之前的地名作为经营地。武隆属重庆 → 放行。
-    m = re.search(r"([\u4e00-\u9fa5]{2,8})(?:分|办事处|项目部)", name)
+    # 分公司：取「分公司/办事处/项目部」之前的地名作为经营地。武隆属重庆 → 放行。
+    # 必须匹配完整「分公司」而非单字「分」，避免「股份有限公司北京分公司」误命中前面的「股份」。
+    m = re.search(r"([\u4e00-\u9fa5]{2,8})(?:分公司|办事处|项目部)", name)
     if m:
         branch = m.group(1)
         if any(mark in branch for mark in TARGET_REGION_MARKS):
@@ -1096,13 +1097,14 @@ def has_judicial_signal(record: dict[str, Any]) -> bool:
 
 
 def bankruptcy_count(record: dict[str, Any]) -> int | None:
-    """查核写回的「破产申请 N 起」。
+    """查核写回的「破产申请 N 起」，以最新一次追加记录为准。
 
     None＝这条记录压根没查过破产这一项（早期记录）；0＝查过、确实为零。两者不能混：
     把「没查」当「为零」会让老记录白拿「无破产」的信任，把「为零」当「没查」又会天天重报。
+    跟进记录按时间追加在末尾，必须取最后一次命中——否则早期「破产申请0」会遮蔽后期新增的破产申请。
     """
-    match = BANKRUPTCY_RE.search(follow(record))
-    return int(match.group(1)) if match else None
+    matches = BANKRUPTCY_RE.findall(follow(record))
+    return int(matches[-1]) if matches else None
 
 
 def bankruptcy_open(record: dict[str, Any]) -> bool:
@@ -1572,6 +1574,85 @@ def _realestate_roster(report: Report, cfg: Config | None = None) -> list[dict[s
         return []
 
 
+def _select_lineup(
+    pool: Sequence[tuple[float, str, str, Any]],
+    history: dict[Any, Any],
+    prior_list: set[str],
+    week: int,
+) -> tuple[list[int], set[str]]:
+    """从按当期总分降序排列的混排候选池中选出至多 MAX_ROWS 行。
+
+    规则：
+    1. on_last_list（上一期在榜）进在跟队，其余进新面孔队；
+    2. recent（近 NEW_FACE_COOLDOWN 期上过榜）决定谁配挂「本期新面孔」标签；
+    3. 7 行在跟 + 3 行新面孔，允许 1 个更高分新面孔顶掉最弱在跟行（6+4）；
+    4. 集团行上限 GROUP_ROW_CAP（上限非下限），超出则以最高分单家补位。
+    """
+    on_last_list: set[str] = {str(k) for k in (prior_list or [])}
+    recent: set[str] = set(on_last_list)
+    for back in range(1, NEW_FACE_COOLDOWN + 1):
+        recent |= _history_keys(history, week - back)
+
+    order = list(range(len(pool)))
+    incumbents = [i for i in order if pool[i][1] in on_last_list]
+    newcomers = [i for i in order if pool[i][1] not in on_last_list]
+
+    last_listed: dict[str, int] = {}
+    for week_key, listed in history.items():
+        try:
+            listed_week = int(week_key)
+        except (TypeError, ValueError):
+            continue
+        if listed_week >= week:
+            continue
+        for name in listed:
+            if last_listed.get(name) is None or last_listed[name] < listed_week:
+                last_listed[name] = listed_week
+
+    def _newcomer_rank(index: int) -> tuple[int, int, float]:
+        name = pool[index][1]
+        gap = last_listed.get(name)
+        if gap is None:
+            return (0, -1, -pool[index][0])
+        # 冷却期内的排在最后，但仍可用——宁可请回两周前下榜的，也不让名单冻住。
+        rank_tier = 2 if week - gap <= NEW_FACE_COOLDOWN else 1
+        return (rank_tier, gap, -pool[index][0])
+
+    newcomers.sort(key=_newcomer_rank)
+
+    keep_slots = MAX_ROWS - NEW_FACE_SLOTS
+    picked = incumbents[:keep_slots] + newcomers[:NEW_FACE_SLOTS]
+    # 2026-12-09 业务负责人补充：3 家新企业是下限，另允许 1 个严格更高分的新面孔顶掉最弱在跟行（6+4）。
+    if len(incumbents) >= keep_slots and len(newcomers) > NEW_FACE_SLOTS:
+        floor = min(incumbents[:keep_slots], key=lambda i: pool[i][0])
+        challenger = newcomers[NEW_FACE_SLOTS]
+        if pool[challenger][0] > pool[floor][0]:
+            picked = [i for i in picked if i != floor] + [challenger]
+    if len(picked) < MAX_ROWS:
+        taken = set(picked)
+        rest = [i for i in order if i not in taken]
+        picked = picked + rest[: MAX_ROWS - len(picked)]
+    picked = sorted(picked)
+
+    group_picked = [i for i in picked if pool[i][2] == "group"]
+    if len(group_picked) > GROUP_ROW_CAP:
+        keep = set(sorted(group_picked, key=lambda i: pool[i][0], reverse=True)[:GROUP_ROW_CAP])
+        dropped = {i for i in group_picked if i not in keep}
+        picked = [i for i in picked if i not in dropped]
+        taken = set(picked)
+        # 被裁掉的集团行若是新面孔，优先从非集团新面孔里补位，守住「每期至少 NEW_FACE_SLOTS 行新面孔」契约。
+        refill_order = newcomers + [i for i in order if i not in set(newcomers)]
+        for i in refill_order:
+            if len(picked) >= MAX_ROWS:
+                break
+            if i in taken or pool[i][2] == "group":
+                continue
+            picked.append(i)
+            taken.add(i)
+        picked = sorted(picked)
+    return picked, recent
+
+
 def build_report(
     records: Sequence[dict[str, Any]],
     as_of: datetime,
@@ -1624,7 +1705,8 @@ def build_report(
     #   · **集团母体/关联平台** 不受地域限制——母体注册在宁波、深圳、上海很常见，
     #     它的作用是判断「这家人有没有病」，不是拿来接触的。砍掉母体就看不出风险。
     # 所以闸门只作用于「独立企业」单条行，集团成员一律放行（由集团聚合统一处理）。
-    out_of_region = [r for r in reach_ok if not in_target_region(r)]
+    out_of_region = [r for r in reach_ok if not in_target_region(r) and not _is_group_member(r)]
+    stats["out_of_region"] = len(out_of_region)
     reach_ok = [r for r in reach_ok if in_target_region(r) or _is_group_member(r)]
 
     groups: dict[str, list[dict[str, Any]]] = {}
@@ -1709,7 +1791,13 @@ def build_report(
             override_groups.append(group_name)
             continue
 
-        heavy = [r for r in members if decayed_score(r, as_of) >= 5]
+        # 集团强信号准入：双分制下兼认「确有司法信号且风险分达标」的成员（既避免旧 60 天半衰期
+        # 让持续出险集团过两月静默掉出名单，也不让全员未查的安静集团被误抬进名单）。
+        heavy = [
+            r for r in members
+            if decayed_score(r, as_of) >= 5
+            or (SCORING_MODE != "legacy" and has_judicial_signal(r) and _dual().risk_score(r, as_of) >= 40.0)
+        ]
         group_strong = len(heavy) >= 2
         with_asset = [r for r in members if has_asset(r)]
         if group_strong:
@@ -1866,26 +1954,6 @@ def build_report(
 
     single_pool = sorted(single_pool, key=single_order, reverse=True)
 
-    # 名单 = 至多 (MAX_ROWS − NEW_FACE_SLOTS) 行在跟 + 至少 NEW_FACE_SLOTS 行本期新面孔。
-    # 新面孔＝近 NEW_FACE_COOLDOWN 期没上过榜；不够就由排序靠前的合格候补顶掉队尾的在跟行，
-    # 被顶掉的行会照常在「名单变动」里报移出——这正是用户要的「每期看得出换了人」。
-    # 两个集合管两件事，不要混用：
-    #   `on_last_list` 决定「谁算在跟行」——只有上一期在榜的才算，其余都进新面孔队列排队。
-    #   `recent`       决定「谁配挂『本期新面孔』标签」——冷却期内上过榜的不算新面孔，
-    #                  否则读者会看到「本期新面孔」其实是两周前刚下榜的老朋友。
-    # 早先这两个判断共用一个集合，结果冷却期把新面孔队列也一起掐空了：
-    # 池子小的时候连续几期一个新面孔都挑不出来，名单直接冻住。
-    on_last_list: set[str] = {str(k) for k in (prior_list or [])}
-    recent: set[str] = set(on_last_list)
-    for back in range(1, NEW_FACE_COOLDOWN + 1):
-        recent |= _history_keys(history, week - back)
-
-    def _is_new_face(key: str) -> bool:
-        return key not in recent
-
-    def _followed(key: str) -> bool:
-        return key in on_last_list
-
     # 榜单必须让集团行与单条行按同一个总分混排。旧写法是「先排好集团、再接上单条」，
     # 于是只要集团数不足 10，所有集团行就会无条件霸占前排，全局排序根本没生效。
     pool: list[tuple[float, str, str, Any]] = [
@@ -1894,82 +1962,12 @@ def build_report(
     pool += [(single_order(r), rec_name(r), "single", r) for r in single_pool]
     pool.sort(key=lambda item: item[0], reverse=True)
 
-    order = list(range(len(pool)))
-    incumbents = [i for i in order if _followed(pool[i][1])]
-    newcomers = [i for i in order if not _followed(pool[i][1])]
-
-    # 新面孔的挑选顺序：没上过榜的优先 → 隔得越久越优先 → 同档按当期总分。
-    # 不做硬性冷却排除：池子小的时候（比如只有 380 条、还被零司法门槛滤掉一批），
-    # 硬冷却会让「可当新面孔的人」提前耗尽，之后若干期一个人都换不出来，名单冻住。
-    # 软排序在池子够大时效果和硬冷却一样（永远优先挑从没露过面的），池子小的时候
-    # 退化成「挑隔得最久的」，最差也就是把两周前下榜的企业请回来，而不是原地不动。
-    last_listed: dict[str, int] = {}
-    for week_key, listed in history.items():
-        try:
-            listed_week = int(week_key)
-        except (TypeError, ValueError):
-            continue
-        if listed_week >= week:
-            continue
-        for name in listed:
-            if last_listed.get(name) is None or last_listed[name] < listed_week:
-                last_listed[name] = listed_week
-
-    def _newcomer_rank(index: int) -> tuple[int, int, float]:
-        name = pool[index][1]
-        gap = last_listed.get(name)
-        if gap is None:
-            return (0, -1, -pool[index][0])
-        # 冷却期内的排在最后，但仍可用——宁可请回两周前下榜的，也不让名单冻住。
-        tier = 2 if week - gap <= NEW_FACE_COOLDOWN else 1
-        return (tier, gap, -pool[index][0])
-
-    newcomers.sort(key=_newcomer_rank)
-
-    keep_slots = MAX_ROWS - NEW_FACE_SLOTS
-    # 「在跟」与「新面孔」各自掐各自的队头，不混排：在跟行之间按当期总分重排，
-    # 但不让新面孔把它们整批挤出去。混排过一次，7 行在跟直接变成 0 行——
-    # 那不是「换尾巴」，是把名单推倒重来，用户跟了几期的线索就全断了。
-    picked = incumbents[:keep_slots] + newcomers[:NEW_FACE_SLOTS]
-    # 2026-12-09 业务负责人补充：3 家新企业是下限，另外还有一个「分高的位」——排在后面但分更高的
-    # 新面孔可以直接顶掉本期分数最低的那一行在跟。原话是「他有一个是他本来就是分高的加上来的
-    # ……这期应该是 4 个」，即名单可能变成「6 行在跟 ＋ 4 行新面孔」。
-    # 只顶一行、且必须严格高于被顶行；在跟行本来就凑不满 keep_slots 时不动手
-    # （那种情况下面的补位逻辑本来就会用新面孔填满，再顶一次会把在跟行顶到 5 行以下）。
-    if len(incumbents) >= keep_slots and len(newcomers) > NEW_FACE_SLOTS:
-        floor = min(incumbents[:keep_slots], key=lambda i: pool[i][0])
-        challenger = newcomers[NEW_FACE_SLOTS]
-        if pool[challenger][0] > pool[floor][0]:
-            picked = [i for i in picked if i != floor] + [challenger]
-    if len(picked) < MAX_ROWS:
-        taken = set(picked)
-        rest = [i for i in order if i not in taken]
-        picked = picked + rest[: MAX_ROWS - len(picked)]
-    picked = sorted(picked)
-
-    # 集团行上限（2026-12-07 用户定版「3 集团 + 7 公司」）：集团行是聚合信号，一行代表
-    # 20–30 家成员，占满名单会让读者通篇看到「某某系」却拿不到可联系的具体主体。
-    # 注意是**上限不是下限**：全库有信号的集团今天只有 3 个，集团不足 3 个时由公司行补满，
-    # 绝不为了凑数把「无新信号」的集团行拉进来（空港系、正成系本季就在观察区）。
-    group_picked = [i for i in picked if pool[i][2] == "group"]
-    if len(group_picked) > GROUP_ROW_CAP:
-        keep = set(sorted(group_picked, key=lambda i: pool[i][0], reverse=True)[:GROUP_ROW_CAP])
-        dropped = {i for i in group_picked if i not in keep}
-        picked = [i for i in picked if i not in dropped]
-        taken = set(picked)
-        for i in order:
-            if len(picked) >= MAX_ROWS:
-                break
-            if i in taken or pool[i][2] == "group":
-                continue
-            picked.append(i)
-            taken.add(i)
-        picked = sorted(picked)
+    picked, recent = _select_lineup(pool, history, prior_list, week)
 
     all_candidates = []
     for index in picked:
         _, key, kind, item = pool[index]
-        new_face = _is_new_face(key)
+        new_face = key not in recent
         if kind == "group":
             candidate = dict(item)
             if new_face and int(candidate.get("streak") or 1) < 2:
@@ -2677,19 +2675,17 @@ def render_xml(report: Report) -> str:
                 "全库均值只有 0.055——实际只贡献约 2 分，等于三成五的权重形同虚设。"
                 "而司法执行记录恰恰是预重整最该看的先行指标。"
                 "拆开后风险分里司法是主项，386 家里没有一家是 0，它真的参与排序。</p>"
-                f"<p><b>① 风险分（判「会不会倒」，回测看这个）</b>＝100 × 证据强度 × 新鲜度。"
-                "证据强度按司法三态分别合成（几何平均，不是加法）："
-                "未查＝基础分^0.70 × 资产密度^0.30 × 0.75；"
-                "查过为零＝基础分^0.65 × 0.12^0.25 × 密度^0.10；"
-                "有记录＝基础分^0.55 × 司法强度^0.35 × 密度^0.10。"
-                f"司法强度＝（被执行×{_j_w['执']:g} ＋终本×{_j_w['终']:g} ＋失信×{_j_w['失']:g} "
-                f"＋限高×{_j_w['限']:g}）对数压到 0–1。"
-                "「查过为零」保留 0.12 地板而不是归零——票交所在榜本身是真实违约证据，"
-                "不因没有司法记录就抹掉，但地板把它的上限压到有司法企业之下。</p>"
+                f"<p><b>① 风险分（判「会不会倒」，回测看这个）</b>＝100 × (基础分^0.60 × 司法强度^0.40) × 新鲜度（与机会分严格正交，不重复计入财产线索数）。"
+                "司法三态统一映射到严格单调的司法强度轴："
+                "查过为零＝0.12（保留票交所在榜违约证据地板，压在有司法之下）；"
+                "未查＝0.18（未核实不确定性）；"
+                "有记录＝0.25 ＋ 0.75 × log归一(加权司法数, 3000) ∈ (0.25, 1.0]。"
+                f"司法加权＝被执行×{_j_w['执']:g} ＋终本×{_j_w['终']:g} ＋失信×{_j_w['失']:g} "
+                f"＋限高×{_j_w['限']:g}（失信/终本直指无力清偿，权重最高；限高为伴生衍生措施权重最低）。</p>"
                 f"<p><b>② 机会分（判「值不值得碰」）</b>＝100 × 资产规模^0.6 × 线索丰富度^0.3 × 可触达^0.1，"
                 "各项对数压缩。1亿=0.12／10亿=0.29／100亿=0.56／1000亿=0.83。"
                 "注意「预估价值」是名下财产线索的评估值，不是净资产、更不是可回收金额，"
-                "只做相对比较，不可当债权保障。</p>"
+                "只做相对比较，不可当债权保障；历史免费页 9999+ 亿封顶口径按 T1 过线值 10 亿保守参与计算。</p>"
                 "<p><b>③ 新鲜度与基础分</b>：新鲜度按 0.5 的半衰期衰减，半衰期按来源分档"
                 "（票交所当期在榜 120 天／延迟披露 150 天／集团母体风险 180 天／实体穿透零命中 365 天）——"
                 "月频榜单的一期有效窗至少 30 天，用 45 天会让同一批企业仅因「月中/月末」差出一倍分。"

@@ -103,7 +103,7 @@ def build_archive_steps() -> list[tuple[str, list[str]]]:
     ]
 
 
-ARCHIVE_HINTS = ("归档", "archive", "注销", "吊销")
+ARCHIVE_HINTS = ("archive-plan", "归档闭环后才允许", "未归档", "待归档出池", "未生成归档计划", "归档未完成")
 
 
 def is_archive_gate_block(stage: str, output: str) -> bool:

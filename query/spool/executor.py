@@ -50,7 +50,7 @@ from .core import (
     validate_payload,
     validate_schema,
 )
-from .lark_cli import NATIVE_RECORDS_PATH, run_lark
+from .lark_cli import LarkProcessError, NATIVE_RECORDS_PATH, run_lark
 
 # Semantic alias used throughout the run artifacts.
 payload_hash = sha256_json
@@ -441,6 +441,7 @@ def normalize_command(
             run_id=run_id,
             mmdd=manifest["run_date_mmdd"],
             schema_fields=schema_fields,
+            date_iso=manifest.get("run_date_iso"),
         )
         digest = payload_hash(payload)
         write_json(store.run_dir / "qcc_results.normalized-input.json", results)
@@ -547,6 +548,46 @@ def _check_ignored(envelope: dict[str, Any]) -> None:
         raise VerificationError("Base returned ignored_fields: " + canonical_json(ignored))
 
 
+def _write_and_verify_one(
+    store: RunStore,
+    item: dict[str, Any],
+    expected: dict[str, Any],
+    payload: dict[str, Any],
+    run_id: str,
+    *,
+    runner: Optional[Callable[[list[str]], Any]] = None,
+    executable: Optional[str] = None,
+    on_conflict: Optional[Callable[[], None]] = None,
+    response_artifact: Optional[str] = None,
+) -> tuple[dict[str, Any], dict[str, Any], list[str]]:
+    """单条记录写回的标准闭环：读前冲突检查 → 幂等跳过或写入 → 校验 ignored → 立即逐字段回读。"""
+    rid = item["rid"]
+    current = _get_current(store, [item], dry_run=False, runner=runner, executable=executable)
+    conflicts = prewrite_conflicts([item], current, payload, run_id)
+    if conflicts:
+        if on_conflict:
+            on_conflict()
+        raise ConflictError("; ".join(conflicts))
+    if not compare_record(expected, current[rid]["fields"]):
+        response = {"ok": True, "data": {"skipped": "already_verified"}}
+    else:
+        one = {"update_records": {rid: expected}}
+        response = invoke(
+            store,
+            update_args(one, store, use_file=runner is None),
+            live=True,
+            runner=runner,
+            executable=executable,
+        )
+        if response_artifact:
+            write_json(store.run_dir / response_artifact, response)
+        _check_ignored(response)
+    readback = invoke(store, get_args(rid), runner=runner, executable=executable)
+    actual = record_from_get(readback, expected_rid=rid)
+    mismatches = compare_record(expected, actual["fields"])
+    return response, actual, mismatches
+
+
 def write_one_command(
     workdir: Path,
     run_id: str,
@@ -567,29 +608,19 @@ def write_one_command(
         if not dry1["update_records"]:
             raise PayloadError("empty dry1")
         batch = read_json(store.run_dir / "batch.json")
-        first = batch[:1]
-        current = _get_current(store, first, dry_run=False, runner=runner, executable=executable)
-        conflicts = prewrite_conflicts(first, current, payload, run_id)
-        if conflicts:
-            raise ConflictError("; ".join(conflicts))
-        rid = first[0]["rid"]
+        item = batch[0]
+        rid = item["rid"]
         expected = dry1["update_records"][rid]
-        # Idempotent crash recovery: if the exact expected values are already there, do not rewrite.
-        if not compare_record(expected, current[rid]["fields"]):
-            response = {"ok": True, "data": {"skipped": "already_verified"}}
-        else:
-            response = invoke(
-                store,
-                update_args(dry1, store, use_file=runner is None),
-                live=True,
-                runner=runner,
-                executable=executable,
-            )
-            write_json(store.run_dir / "write_one_response.json", response)
-            _check_ignored(response)
-        readback = invoke(store, get_args(rid), runner=runner, executable=executable)
-        actual = record_from_get(readback, expected_rid=rid)
-        mismatches = compare_record(expected, actual["fields"])
+        _, actual, mismatches = _write_and_verify_one(
+            store,
+            item,
+            expected,
+            payload,
+            run_id,
+            runner=runner,
+            executable=executable,
+            response_artifact="write_one_response.json",
+        )
         verification = {"rid": rid, "ok": not mismatches, "mismatches": mismatches, "record": actual}
         write_json(store.run_dir / "write_one_verification.json", verification)
         if mismatches:
@@ -626,27 +657,16 @@ def write_rest_command(
         for rid, expected in rest["update_records"].items():
             if rid in done:
                 continue
-            item = by_rid[rid]
-            current = _get_current(store, [item], dry_run=False, runner=runner, executable=executable)
-            conflicts = prewrite_conflicts([item], current, payload, run_id)
-            if conflicts:
-                store.set_state("rest_partial")
-                raise ConflictError("; ".join(conflicts))
-            if not compare_record(expected, current[rid]["fields"]):
-                response = {"ok": True, "data": {"skipped": "already_verified"}}
-            else:
-                one = {"update_records": {rid: expected}}
-                response = invoke(
-                    store,
-                    update_args(one, store, use_file=runner is None),
-                    live=True,
-                    runner=runner,
-                    executable=executable,
-                )
-                _check_ignored(response)
-            readback = invoke(store, get_args(rid), runner=runner, executable=executable)
-            actual = record_from_get(readback, expected_rid=rid)
-            mismatches = compare_record(expected, actual["fields"])
+            response, _, mismatches = _write_and_verify_one(
+                store,
+                by_rid[rid],
+                expected,
+                payload,
+                run_id,
+                runner=runner,
+                executable=executable,
+                on_conflict=lambda: store.set_state("rest_partial"),
+            )
             entry = {"rid": rid, "ok": not mismatches, "mismatches": mismatches, "response": response}
             ledger["records"].append(entry)
             write_json(ledger_path, ledger)
@@ -905,7 +925,6 @@ def resume_command(
             expected = payload["update_records"][rid]
             matches = not compare_record(expected, fields)
             old_note = item.get("existing_followup") or ""
-            from .core import cell_text
             unchanged = cell_text(fields.get("跟进记录")) == old_note
             rows.append({"rid": rid, "matches_payload": matches, "unchanged": unchanged})
         conflicts = [r["rid"] for r in rows if not r["matches_payload"] and not r["unchanged"]]

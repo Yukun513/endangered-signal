@@ -2199,5 +2199,77 @@ class TaxSourceTests(unittest.TestCase):
         self.assertAlmostEqual(s_tax / s_zero, expect, places=2)
 
 
+class BusinessAuditRegressionTests(unittest.TestCase):
+    """破产预重整业务与评分审计回归测试。"""
+
+    def setUp(self):
+        sys.path.insert(0, str(ROOT))
+        from snapshot import scoring
+        self.sc = scoring
+        self.as_of = dt.datetime(2026, 12, 22, 0, 0, tzinfo=scoring.CST)
+
+    def _rec(self, **over):
+        base = {
+            "债务人": "成都测试实业有限公司",
+            "信号源": "SRC票交所",
+            "信号明细": "A10(票交所在榜)x0.5^2d/60d=9.7",
+            "司法标签": "执x1；终x0；失x0；限x0",
+            "财产线索数": 100,
+            "预估价值(亿)": 10.0,
+            "信号日期": "2026-12-20T00:00:00.000+08:00",
+            "窗口状态": ["可触达"],
+        }
+        base.update(over)
+        return base
+
+    def test_risk_score_monotonic_across_judicial_states_and_orthogonal_to_clues(self):
+        """查过全0 < 未查 < 轻度司法(执x1) < 中度司法(执x5终x2)，且财产线索数不污染风险分。"""
+        zero = self.sc.risk_score(self._rec(司法标签="执x0；终x0；失x0；限x0"), self.as_of)
+        unknown = self.sc.risk_score(self._rec(司法标签=""), self.as_of)
+        light = self.sc.risk_score(self._rec(司法标签="执x1；终x0；失x0；限x0"), self.as_of)
+        medium = self.sc.risk_score(self._rec(司法标签="执x5；终x2；失x0；限x0"), self.as_of)
+        self.assertLess(zero, unknown)
+        self.assertLess(unknown, light)
+        self.assertLess(light, medium)
+        # 正交性：改财产线索数不应改变风险分
+        high_clue = self.sc.risk_score(self._rec(财产线索数=999), self.as_of)
+        low_clue = self.sc.risk_score(self._rec(财产线索数=0), self.as_of)
+        self.assertEqual(high_clue, low_clue)
+
+    def test_parse_judicial_supports_separator_variants_and_classify_source_handles_piaojiao(self):
+        self.assertEqual(self.sc.parse_judicial("执×3；终X2；失x1；限×4"), {"执": 3, "终": 2, "失": 1, "限": 4})
+        self.assertEqual(self.sc.classify_source(self._rec()), "票交所·当期在榜")
+        self.assertEqual(
+            self.sc.classify_source(self._rec(信号源="SRC票交所(202609延迟披露)", 信号明细="延迟披露")),
+            "票交所·延迟披露",
+        )
+
+    def test_opp_score_caps_free_page_9999_ceiling(self):
+        capped = self._rec(**{"预估价值(亿)": 9999, "历史备注": "企查查免费页面封顶9999+亿"})
+        normal_10 = self._rec(**{"预估价值(亿)": 10.0, "历史备注": ""})
+        self.assertEqual(
+            self.sc.opp_score(capped, self.as_of),
+            self.sc.opp_score(normal_10, self.as_of),
+        )
+
+    def test_days_since_handles_iso_date_and_full_year_check_date(self):
+        jan_as_of = dt.datetime(2027, 1, 5, 0, 0, tzinfo=self.sc.CST)
+        rec = {"信号日期": None, "查核日期": "2026-12-20"}
+        self.assertEqual(self.sc.days_since(rec, jan_as_of), 16)
+
+    def test_bankruptcy_count_reads_latest_followup_not_oldest(self):
+        rec = {
+            "历史备注": "11-20查核(DSH)：破产申请0。",
+            "跟进记录": "12-22查核(DSH)：破产申请2。",
+        }
+        self.assertEqual(wl.bankruptcy_count(rec), 2)
+        self.assertTrue(wl.bankruptcy_open(rec))
+
+    def test_region_gate_joint_stock_company_with_out_of_region_branch(self):
+        """「股份有限公司北京分公司」不能被前面的「股份」误截断成重庆本地。"""
+        rec = {"债务人": "重庆某某股份有限公司北京分公司"}
+        self.assertFalse(wl.in_target_region(rec))
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)

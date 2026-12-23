@@ -14,13 +14,17 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import subprocess
 import sys
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-SCHEDULE_JSON = Path(r"C:\Users\ljadmin\.miantuan\storages\schedule.json")
+SCHEDULE_JSON = Path(
+    os.environ.get("MIANTUAN_SCHEDULE_JSON")
+    or r"C:\Users\ljadmin\.miantuan\storages\schedule.json"
+)
 QUERY_TASK_KEY = "20261127T093000"
 
 # 文档里允许出现的节奏声明 → 对应的 RRULE 语义
@@ -39,6 +43,8 @@ DOC_GLOBS = [
 
 def rrule_cadence() -> tuple[str, str]:
     """从 schedule.json 读查数任务的 RRULE，返回 (raw, 语义)。"""
+    if not SCHEDULE_JSON.exists():
+        return "", "missing"
     data = json.loads(SCHEDULE_JSON.read_text(encoding="utf-8"))
     for task in (data.get("tables", {}).get("tasks") or {}).values():
         rrule = str((task.get("record") or {}).get("rrule") or "")

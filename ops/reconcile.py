@@ -24,13 +24,21 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import subprocess
 import sys
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 REPO = Path(__file__).resolve().parents[1]
-SCHEDULE_JSON = Path(r"C:\Users\ljadmin\.miantuan\storages\schedule.json")
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+from common.runtime import is_placeholder, runtime_config  # noqa: E402
+
+SCHEDULE_JSON = Path(
+    os.environ.get("MIANTUAN_SCHEDULE_JSON")
+    or r"C:\Users\ljadmin\.miantuan\storages\schedule.json"
+)
 RUNS_DIR = REPO / "query" / "runs"
 LEDGER_DIR = REPO / "weekly" / "state" / "ledger"
 STATE_FILE = REPO / "state" / "_reconcile_state.json"
@@ -47,8 +55,10 @@ def now_cst() -> datetime:
     return datetime.now(CST)
 
 
-def load_delivered_dates(task_key: str) -> tuple[dict, bool]:
+def load_delivered_dates(task_key: str) -> tuple[bool, bool]:
     """返回 (今天是否投递, 任务是否存在)。deliveredAt 是 UTC ISO，转本地日期。"""
+    if not SCHEDULE_JSON.exists():
+        return False, False
     data = json.loads(SCHEDULE_JSON.read_text(encoding="utf-8"))
     today = now_cst().date()
     found = False
@@ -96,7 +106,9 @@ def weekly_status(today) -> str:
 
 
 def _lark_argv(text: str) -> list[str]:
-    cli = json.loads((REPO / "state" / "runtime.json").read_text(encoding="utf-8"))
+    cli = runtime_config()
+    if is_placeholder(cli.get("notify_user_id")):
+        raise RuntimeError("state/runtime.json 未配置 notify_user_id，拒绝发送告警")
     cli_cmd = cli.get("lark_cli_cmd") or "lark-cli"
     return [
         cli_cmd, "im", "+messages-send",
