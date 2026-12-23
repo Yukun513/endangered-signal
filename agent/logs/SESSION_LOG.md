@@ -287,9 +287,10 @@
 
 - 基线 Commit：`8d268d8`（`main`，与 `origin/main` 一致）
 - 本轮代码提交：`90ab105`（提交信息 `fix: 修复编排器/归档闭环/司法三态/回测对齐/快照 PIT 五组高危缺陷并隔离测试 IO`，13 个文件，+681/−93）
-- 本轮文档提交：`0c8c137`（提交信息 `docs: 同步第二轮审查的记忆文档（SESSION_LOG/ISSUE_LOG/DECISION_LOG/CURRENT_STATUS/KNOWN_ISSUES/TEST_STATUS/ARCHITECTURE/BUSINESS_LOGIC/HANDOFF）`，10 个文件，+385/−79）
+- 本轮文档提交：`0c8c137`（记忆文档）、`f31a965`（回填真实 Commit ID）、`f57ccf8`（补同步 `DATA_DICTIONARY.md`）
+- 远端 `origin/main` 最新：`f57ccf8`
 - 是否提交：是
-- 是否推送：是（推送至 `origin/main`）
+- 是否推送：是（经 SSH 通道推送成功；HTTPS 通道因本机代理 7890 端口关闭、环境代理 502 而不可用，改用 `git@github.com` SSH 地址推送后经 GitHub API 复核分支 SHA 一致）
 - 未提交修改：无
 
 ### 十二、下一步建议

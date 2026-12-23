@@ -8,8 +8,9 @@
 - **工作分支**：`main`
 - **前序 Commit**：`70e8546`（业务与架构修复）、`1a012bb`（04 表回测增强与 `agent/` 主文档）、`8899da3`（`.gitignore` 放行 `agent/logs/`）、`8d268d8`（README 同步与根 README 脱敏）
 - **本轮代码 Commit**：`90ab105`
-- **本轮文档 Commit**：`0c8c137`
-- **是否已推送**：是（`origin/main`）
+- **本轮文档 Commit**：`0c8c137`（记忆文档）、`f31a965`（回填真实 Commit ID）、`f57ccf8`（补同步 `DATA_DICTIONARY.md`）
+- **远端 main 最新**：`f57ccf8`
+- **是否已推送**：是（`origin/main`，经 SSH 通道推送成功）
 
 ---
 
