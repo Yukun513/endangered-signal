@@ -38,19 +38,36 @@ def run_step(args: list[str]) -> tuple[int, str]:
 
 
 def extract_json(text: str) -> dict | None:
-    """从输出中提取最后一个可解析的 JSON 对象（输出可能混有 LARK_ARGV 行等噪声）。"""
+    """从输出中提取最外层的 JSON 对象（输出可能混有 LARK_ARGV 行等噪声）。
+
+    2026-12-23 修复：旧实现逐个左花括号尝试解析并不断覆盖 `best`，遇到嵌套结构时
+    最终留下的是**最内层**子对象，而不是包含 `run_id` 的外层响应。表现为 select
+    明明成功却报「解析 run_id 失败」。
+
+    选取规则：在所有能解析出的对象中，排除「被另一个候选完全包含」的（即嵌套子对象），
+    取剩下的**最后一个**。这样既不会取到内层 selection，也保持了「输出末尾通常是
+    最终结果」的既有约定（多段平级 JSON 时取最后一段）。
+    """
     decoder = json.JSONDecoder()
-    best = None
+    spans: list[tuple[int, int, dict]] = []
     idx = text.find("{")
     while idx != -1:
         try:
-            obj, _ = decoder.raw_decode(text[idx:])
+            obj, end = decoder.raw_decode(text[idx:])
             if isinstance(obj, dict):
-                best = obj
+                spans.append((idx, idx + end, obj))
         except ValueError:
             pass
         idx = text.find("{", idx + 1)
-    return best
+    if not spans:
+        return None
+    # 只保留不被其他候选区间包含的对象（去掉嵌套子对象）。
+    top = [
+        (s, e, o)
+        for s, e, o in spans
+        if not any(s2 <= s and e <= e2 and (s2, e2) != (s, e) for s2, e2, _ in spans)
+    ]
+    return (top or spans)[-1][2]
 
 
 def fail(run_id: str | None, stage: str, output: str) -> int:
@@ -66,9 +83,25 @@ def cmd_start(_args: argparse.Namespace) -> int:
     if code != 0:
         return fail(None, "select", out)
     payload = extract_json(out) or {}
+    # 2026-12-23 修复：select 在「当天已有写回批次」时按防风控纪律返回
+    # state=already_ran_today / skipped=True 且退出码 0。旧实现直接去找 run_id，
+    # 拿不到就报失败，把「正常跳过」误报成故障；更糟的是随后仍可能被手工重跑，
+    # 开出第二批、突破每日 ≤20 家上限。这里显式识别为「本日已完成」。
+    if payload.get("skipped") or payload.get("state") == "already_ran_today":
+        existing = payload.get("existing_batches") or []
+        print(f"[编排] 本日批次已完成，跳过：{payload.get('note') or ''}".rstrip())
+        if existing:
+            print(f"[编排] 当日既有批次：{', '.join(str(x) for x in existing)}")
+        print("[编排] 如需补跑：python -X utf8 query\\signal_pool.py select --allow-second-batch")
+        return 0
     run_id = payload.get("run_id")
     if not run_id:
         return fail(None, "select(解析run_id)", out[-600:])
+    state = payload.get("state")
+    if state == "no_work":
+        # 选批成功但没有可查企业：不是故障，也不该写 state 让 finish 去找空批次。
+        print(f"[编排] select 完成 run={run_id}，本批无可查企业（state=no_work），无需后续写回")
+        return 0
     STATE_FILE.parent.mkdir(parents=True, exist_ok=True)
     STATE_FILE.write_text(json.dumps({"run_id": run_id}, ensure_ascii=False), encoding="utf-8")
     selection = payload.get("selection") or {}

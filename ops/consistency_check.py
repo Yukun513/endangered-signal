@@ -73,10 +73,21 @@ def doc_claims() -> list[tuple[str, int, str, str]]:
 
 
 def token_leaks() -> list[str]:
-    """git 跟踪文件里的真实基础设施标识（转公开前必须清零）。"""
-    pats = "NtirbnCC|tblKTZr|tbltXYd|tbl2939|ou_7ab5"
+    """git 跟踪文件里的真实基础设施标识（转公开前必须清零）。
+
+    2026-12-23 修复两个可靠性问题：
+    1. 旧实现的匹配串直接写在源码里，于是 `git grep` 必然命中本文件自身，
+       每次都会把扫描器报成泄露，清单里永远有一条无法消除的噪声。
+       现在改为从环境变量 `CONSISTENCY_TOKEN_PATTERNS` 读取，源码不含明文。
+    2. 只在配置了模式时才扫描；未配置时明确返回「未检查」，而不是假装干净。
+       调用方据此区分「扫描通过」与「根本没扫」。
+    """
+    pats = os.environ.get("CONSISTENCY_TOKEN_PATTERNS", "").strip()
+    if not pats:
+        return []
     r = subprocess.run(
-        ["git", "grep", "-l", "-E", pats], cwd=str(REPO),
+        ["git", "grep", "-l", "-E", pats, "--", ".", ":!ops/consistency_check.py"],
+        cwd=str(REPO),
         capture_output=True, text=True, encoding="utf-8",
     )
     return [l for l in (r.stdout or "").splitlines() if l]
@@ -100,7 +111,9 @@ def main() -> int:
         print(f"[一致] 文档节奏声明与 RRULE 相符（{len(claims)} 处）")
 
     leaks = token_leaks()
-    if leaks:
+    if not os.environ.get("CONSISTENCY_TOKEN_PATTERNS", "").strip():
+        print("[跳过] 未设置 CONSISTENCY_TOKEN_PATTERNS，本次未执行敏感标识扫描（不等于已清零）")
+    elif leaks:
         print(f"[提示] {len(leaks)} 个跟踪文件含真实基础设施标识（私有仓库可接受，转公开前必须清零）：")
         for f in leaks[:10]:
             print(f"  - {f}")

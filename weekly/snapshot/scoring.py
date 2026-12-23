@@ -90,6 +90,9 @@ W_OPP = 0.4
 # 二、解析与归一
 # ============================================================
 
+JUDICIAL_KEYS = ("执", "终", "失", "限")
+
+
 def parse_judicial(text):
     """'执x3；终x45；失x19；限x168' -> {'执':3,'终':45,'失':19,'限':168}
     同时兼容半角 x、大写 X 与全角 ×（与周报层口径一致）。
@@ -99,12 +102,23 @@ def parse_judicial(text):
         return None
     found = False
     d = {}
-    for k in ("执", "终", "失", "限"):
+    for k in JUDICIAL_KEYS:
         m = re.search(k + r"[xX×](\d+)", str(text))
         if m:
             d[k] = int(m.group(1))
             found = True
     return d if found else None
+
+
+def judicial_coverage(text):
+    """返回司法标签里**可解析出的项数**（0~4）。
+
+    2026-12-23 修复三态漏洞：`parse_judicial` 只要命中任意一项就返回字典，
+    调用方按 `j.get(k, 0)` 取缺失项，于是「执x0；终缺失；失缺失；限缺失」
+    与「四项全 0」被算成同一个分数、同样通过零司法门槛。两者业务含义完全不同：
+    前者是**没查清**，后者是**查清且干净**。任何按零兜底的路径都必须先看这个数。
+    """
+    return len(parse_judicial(text) or {})
 
 
 def classify_source(row):
@@ -458,7 +472,13 @@ def risk_score(row, as_of):
 
     j = parse_judicial(row.get("司法标签"))
     raw_j = sum(j.get(k, 0) * w for k, w in J_W.items()) if j else 0
-    js = None if j is None else _log_norm(raw_j, JUDICIAL_CAP)
+    # 2026-12-23 修复：只有「四项计数齐全且全 0」才算查过为零。缺项时若已有计数 >0，
+    # 有司法记录这件事本身已成立（按已知计数取下界，不因缺项而降级）；
+    # 缺项且已知计数全 0，则属于「没查清」，必须归入未查，不能按零司法算。
+    if j is None or (raw_j == 0 and len(j) < len(JUDICIAL_KEYS)):
+        js = None
+    else:
+        js = _log_norm(raw_j, JUDICIAL_CAP)
 
     if js is None:
         js_eff = JUDICIAL_FLOOR_UNKNOWN

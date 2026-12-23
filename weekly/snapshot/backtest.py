@@ -57,6 +57,22 @@ def entity_key(row: dict[str, Any]) -> str:
     return f"NAME:{name}" if name else ""
 
 
+def entity_keys(row: dict[str, Any]) -> set[str]:
+    """实体的**全部**可用对齐键（USCC 与名称都给），用于跨新旧快照的样本对齐。
+
+    2026-12-23 修复：只给单一键时，「事件有 USCC、旧快照只有名称」的同一家企业
+    会同时出现在正样本与负样本里，精确率被系统性低估。正负两侧统一改用这组键。
+    """
+    keys: set[str] = set()
+    uscc = cell(row.get("统一社会信用代码") or row.get("uscc")).upper()
+    if uscc:
+        keys.add(f"USCC:{uscc}")
+    name = _norm_name(row.get("企业名") or row.get("债务人") or row.get("name"))
+    if name:
+        keys.add(f"NAME:{name}")
+    return keys
+
+
 def validate_point_in_time(snapshot_row: dict[str, Any]) -> dict[str, Any]:
     """对单条 04 表快照执行 Point-in-Time 防未来信息泄漏审计。"""
     snap_date = _parse_date(snapshot_row.get("快照日期") or snapshot_row.get("snapshot_date"))
@@ -249,21 +265,56 @@ def run_backtest(
         for ev in events_list
     ]
 
-    pos_keys = {entity_key(ev) for ev in events_list if entity_key(ev)}
+    # 2026-12-23 修复：正负样本必须用**同一套多键**对齐。
+    # 旧实现只取单一 entity_key()：事件有 USCC、旧快照只有企业名时，
+    # evaluate_event() 能正确判为 true_early_warning，同一企业却以 NAME:xxx
+    # 落进负样本池并被当成误报，精确率被系统性低估（实测 1.0 被算成 0.5）。
+    pos_keys: set[str] = set()
+    for ev in events_list:
+        pos_keys |= entity_keys(ev)
+
+    # 名称→USCC 的映射来自「两者都齐全」的快照行；用于把只有名称的旧行
+    # 归并到同一实体，避免同一家企业在分母里被重复计数。
+    name_to_uscc: dict[str, str] = {}
+    for row in detail_rows:
+        keys = entity_keys(row)
+        name = next((k for k in keys if k.startswith("NAME:")), "")
+        uscc = next((k for k in keys if k.startswith("USCC:")), "")
+        if name and uscc:
+            name_to_uscc.setdefault(name, uscc)
+
+    def _entity_id(keys: set[str]) -> str:
+        uscc = next((k for k in keys if k.startswith("USCC:")), "")
+        if uscc:
+            return uscc
+        name = next((k for k in keys if k.startswith("NAME:")), "")
+        return name_to_uscc.get(name, name)
+
+    pos_ids = {_entity_id(entity_keys(ev)) for ev in events_list if entity_keys(ev)}
+    pos_ids |= {k for k in pos_keys if k.startswith("USCC:")}
+
     all_entities: dict[str, bool] = {}
     for row in detail_rows:
         pit = validate_point_in_time(row)
         if not pit["valid_pit"]:
             continue
-        key = entity_key(row)
-        if not key:
+        row_keys = entity_keys(row)
+        if not row_keys:
             continue
+        entity_id = _entity_id(row_keys)
         hit = _is_alert_hit(
             row, risk_threshold=risk_threshold, top_k=top_k, include_lineup=include_lineup
         )
-        all_entities[key] = all_entities.get(key, False) or hit
+        all_entities[entity_id] = all_entities.get(entity_id, False) or hit
 
-    neg_entities = {k: v for k, v in all_entities.items() if k not in pos_keys}
+    # 负样本 = 出现过、且通过任一键能确认不是正样本的实体。
+    def _is_positive(entity_id: str) -> bool:
+        if entity_id in pos_ids or entity_id in pos_keys:
+            return True
+        name = next((n for n, u in name_to_uscc.items() if u == entity_id), "")
+        return bool(name) and name in pos_keys
+
+    neg_entities = {k: v for k, v in all_entities.items() if not _is_positive(k)}
     true_early = [r for r in results if r["outcome"] == "true_early_warning"]
     post_hoc = [r for r in results if r["outcome"] == "post_hoc_match"]
     leakage = [r for r in results if r["outcome"] == "leakage_suspect"]

@@ -182,6 +182,7 @@ JUDICIAL_WEIGHTS = {"executed": 2.0, "finished": 1.0, "dishonest": 4.0, "limited
 # 或全角 ×（从企查查页面复制时三种都见过），三种都认。但分隔符必须存在——
 # 放开成「执12」会把正文散段里的历史口径（如「执行中案件执25」）误读成当期压力。
 JUDICIAL_SEP = "[xX×]"
+JUDICIAL_COUNT_KEYS = ("执", "终", "失", "限")
 JUDICIAL_ANY_RE = "[执终失限][xX×][0-9]+"
 # 「写了数字却对不上标准写法」的嫌疑：用来把「解析失败悄悄变成 0 司法压力」
 # 暴露成报告里的一行，而不是无声降分。
@@ -562,6 +563,18 @@ def has_judicial_numbers(record: dict[str, Any]) -> bool:
     return bool(re.search(JUDICIAL_ANY_RE, text(record.get("司法标签"))))
 
 
+def judicial_item_count(record: dict[str, Any]) -> int:
+    """司法标签里能解析出**几项**（0~4）。
+
+    2026-12-23 修复：`has_judicial_numbers` 只问「有没有任意一项」，
+    于是「执x0；终x缺失；失x缺失；限x缺失」也被视为已核实，
+    进而通过零司法门槛被移出主榜——但那家企业其实没查清。
+    零司法判定必须要求四项齐全。
+    """
+    raw = text(record.get("司法标签"))
+    return sum(1 for key in JUDICIAL_COUNT_KEYS if re.search(rf"{key}{JUDICIAL_SEP}\d+", raw))
+
+
 def unparsed_judicial_records(records: Sequence[dict[str, Any]]) -> list[str]:
     """司法标签写了数字、但对不上标准写法，因而被当成 0 司法压力的那些企业。
 
@@ -579,8 +592,16 @@ def unparsed_judicial_records(records: Sequence[dict[str, Any]]) -> list[str]:
 
 
 def is_known_zero_judicial(record: dict[str, Any]) -> bool:
-    """已核实且确实零司法信号：四项计数都有、且加权点数 ≤ JUDICIAL_GATE。"""
-    return has_judicial_numbers(record) and judicial_points(record) <= JUDICIAL_GATE
+    """已核实且确实零司法信号：**四项计数都齐全**、且加权点数 ≤ JUDICIAL_GATE。
+
+    2026-12-23 修复：旧判据只要求「任意一项可解析」，导致「执x0；终x缺失；
+    失x缺失；限x缺失」也被当成已核实的零司法，从主榜移入观察区。
+    缺项代表没查清，与「查清且干净」必须分开。
+    """
+    return (
+        judicial_item_count(record) == len(JUDICIAL_COUNT_KEYS)
+        and judicial_points(record) <= JUDICIAL_GATE
+    )
 
 
 def score_components(record: dict[str, Any], as_of: datetime) -> tuple[float, float, float]:
@@ -1785,7 +1806,9 @@ def build_report(
                 "note": note,
                 "manual_snapshot": True,
                 "_judicial": sum(judicial_points(r) for r in members),
-                "_judicial_known": all(has_judicial_numbers(r) for r in members),
+                "_judicial_known": all(
+                    judicial_item_count(r) == len(JUDICIAL_COUNT_KEYS) for r in members
+                ),
             }
             candidates.append((_group_key(members, as_of, bonus), candidate))
             override_groups.append(group_name)
@@ -1859,7 +1882,9 @@ def build_report(
                 "note": note,
                 "manual_snapshot": False,
                 "_judicial": sum(judicial_points(r) for r in members),
-                "_judicial_known": all(has_judicial_numbers(r) for r in members),
+                "_judicial_known": all(
+                    judicial_item_count(r) == len(JUDICIAL_COUNT_KEYS) for r in members
+                ),
             }
             candidates.append((_group_key(members, as_of, bonus), candidate))
             continue
@@ -3418,8 +3443,33 @@ def _message_id(payload: dict[str, Any]) -> str:
     return str(message_id)
 
 
+def _frozen_report_input(artifacts: Path, ledger: dict[str, Any]) -> list[dict[str, Any]] | None:
+    """从账本登记的冻结快照文件恢复本期输入；取不到返回 None（由调用方退回实时表）。
+
+    2026-12-23：周报从 `fetched` 起就把输入落盘为 records_*.json，续跑与首次运行
+    都应以该文件为准。快照若重读实时表，一旦出稿后 01 被改动，04 记录的就是
+    另一批数据，与已发出的周报对不上，回测的 Point-in-Time 前提也被破坏。
+    """
+    name = ledger.get("snapshot_filename")
+    if not name:
+        return None
+    path = artifacts / name
+    if not path.is_file():
+        return None
+    try:
+        rows = load_fixture([path])
+    except Exception:
+        return None
+    return rows or None
+
+
 def _snapshot_after_send(
-    as_of: datetime, ledger: dict[str, Any], *, adhoc: bool
+    as_of: datetime,
+    ledger: dict[str, Any],
+    *,
+    adhoc: bool,
+    records: Sequence[dict[str, Any]] | None = None,
+    writer_module: Any = None,
 ) -> dict[str, Any]:
     """周报发完后追加一期 04 分数快照。
 
@@ -3435,6 +3485,16 @@ def _snapshot_after_send(
     preview 有 7 个是 None、1 个是 False，只有 1 个是 True。靠账本字段判断，
     真实点「立即运行」时会写出一堆同日的杂批次。调用点本来就握着 adhoc 布尔值，
     那个才是准的。
+
+    2026-12-23 修复：
+    - `records` 传入本期报告实际使用的冻结快照（state/artifacts/records_*.json），
+      不再重读实时 01 表。此前若周报出稿后表内数据变化，04 快照与当期周报对不上，
+      回测会拿一份「没发过的分数」当历史。
+    - 写入后补 `verify_sample()` 回读校验，失败如实回报（此前自动路径只建不验）。
+
+    `writer_module` 是测试隔离用的注入点：离线测试必须能替换掉真实 `lark-cli`
+    调用，否则在配置完整的生产机上跑测试会读真实 04 表、甚至写入。
+    None 时按原逻辑导入 `snapshot.writer`。
     """
     if adhoc or ledger.get("report_kind") != "weekly_report":
         return {"ok": True, "skipped": "非计划任务周报，不写快照"}
@@ -3443,18 +3503,26 @@ def _snapshot_after_send(
         # 不能假设 cwd/脚本目录已经在 sys.path 里，这里显式补一次。
         if str(BASE_DIR) not in sys.path:
             sys.path.insert(0, str(BASE_DIR))
-        from snapshot import core as snap_core, writer as snap_writer
+        from snapshot import core as snap_core
+
+        snap_writer = writer_module
+        if snap_writer is None:
+            from snapshot import writer as snap_writer
 
         batch = snap_core.snapshot_batch_id(as_of)
         if batch in snap_writer.existing_batches():
             return {"ok": True, "skipped": f"批次 {batch} 已存在", "batch": batch}
-        rows = snap_writer.fetch_all(TABLE_ID)
+        source = "frozen_report_input"
+        rows = list(records or [])
         if not rows:
-            return {"ok": False, "error": "01 表为空"}
+            source = "live_table_01"
+            rows = snap_writer.fetch_all(TABLE_ID)
+        if not rows:
+            return {"ok": False, "error": "01 表为空且无冻结输入"}
         lineup, issue = _lineup_from_ledger(ledger)
         watch = _watch_from_ledger(ledger)
         scored = snap_core.rank_all([snap_core.score_one(r, as_of) for r in rows])
-        records = (
+        records_out = (
             snap_core.build_detail_records(
                 scored, batch=batch, as_of=as_of, lineup_names=lineup, watch_names=watch
             )
@@ -3462,17 +3530,25 @@ def _snapshot_after_send(
         )
         gap = snap_core.build_gap_record(scored, batch=batch, as_of=as_of)
         if gap:
-            records.append(gap)
-        snap_core.validate_records(records)
-        created = snap_writer.create_records(records, live=True)
-        return {
-            "ok": True,
+            records_out.append(gap)
+        snap_core.validate_records(records_out)
+        created = snap_writer.create_records(records_out, live=True)
+        checks = snap_writer.verify_sample(created, records_out)
+        bad = [c for c in checks if not c.get("ok")]
+        result = {
+            "ok": not bad,
             "batch": batch,
             "written": len(created),
+            "source": source,
+            "rows_in": len(rows),
             "lineup_from": issue,
             "lineup_size": len(lineup),
             "watch_size": len(watch),
+            "verify": checks,
         }
+        if bad:
+            result["error"] = f"04 回读校验失败 {len(bad)} 条"
+        return result
     except Exception as exc:  # 快照是附加动作，任何异常都不得拖垮周报
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
 
@@ -3537,8 +3613,13 @@ def execute_weekly(
     mode: str = "auto",
     process_runner: Callable[..., Any] = subprocess.run,
     prefetch_realestate: bool = False,
+    snapshot_writer: Any = None,
 ) -> dict[str, Any]:
-    """真实执行路径；本实现任务的测试只用假 process_runner。"""
+    """真实执行路径；本实现任务的测试只用假 process_runner。
+
+    `snapshot_writer` 供离线测试注入假的 04 写入通道。不注入时快照会走真实
+    `lark-cli`——这正是此前「离线测试实际打到真实表」的入口。
+    """
     cfg.state_dir.mkdir(parents=True, exist_ok=True)
     artifacts = cfg.state_dir / "artifacts"
     ledgers = cfg.state_dir / "ledger"
@@ -3746,7 +3827,15 @@ def execute_weekly(
             _commit_week_histories(cfg, week, ledger)
         # 2026-12-22：周报发出后追加 04 分数快照。失败不影响本函数结果，
         # 只在返回值里如实回报，供调用方和调度方看到。
-        snapshot_result = _snapshot_after_send(as_of, ledger, adhoc=adhoc)
+        # 2026-12-23：显式传入本期报告实际使用的冻结输入，避免重读实时表后
+        # 快照与已发出的周报不一致（回测会拿没发过的分数当历史）。
+        # records 只在首次抓取分支存在；续跑（fetched/rendered）从落盘快照恢复。
+        frozen = locals().get("records")
+        if not frozen:
+            frozen = _frozen_report_input(artifacts, ledger)
+        snapshot_result = _snapshot_after_send(
+            as_of, ledger, adhoc=adhoc, records=frozen, writer_module=snapshot_writer
+        )
         if not snapshot_result.get("ok", True):
             print(
                 f"[snapshot] 快照写入失败（周报已发出，不受影响）：{snapshot_result.get('error')}",

@@ -1039,6 +1039,39 @@ class AuditRegressionTests(OfflineCase):
         )
         self.assertIsNone(got[rec_id(1)])
 
+    def test_archive_plan_still_deletes_pool_row_when_already_in_archive(self):
+        """2026-12-23 缺陷回归：同名企业已在 03 时，01 也必须进删除计划。
+
+        旧实现只记 skipped、不产出 deletes，archive_gate 还判 done，
+        于是主表记录永远删不掉，而日志显示归档已完成。
+        """
+        from spool.core import archive_gate, archive_plan
+
+        schema = archive_fields_envelope()["data"]["fields"]
+        payload = {"update_records": {"recA": {"存续状态": "注销"}}}
+        current = {
+            "recA": {
+                "rid": "recA",
+                "fields": {"债务人": "重复归档有限公司", "存续状态": "注销", "查核日期": "2026-12-23"},
+            }
+        }
+        plan = archive_plan(
+            payload, current, mmdd="12-23", archive_schema=schema,
+            existing_names={"重复归档有限公司"},
+        )
+        self.assertEqual(plan["creates"], [])
+        self.assertEqual([d["rid"] for d in plan["deletes"]], ["recA"])
+        self.assertTrue(plan["deletes"][0]["reused_archive"])
+        self.assertEqual(archive_gate(plan)["status"], "pending")
+
+    def test_archive_gate_pending_until_purge_has_run(self):
+        """03 建好但 01 未删时，闸门不得判 done。"""
+        from spool.core import archive_gate
+
+        plan = {"creates": [{"rid": "recA", "name": "甲"}], "deletes": [{"rid": "recA", "name": "甲"}]}
+        self.assertEqual(archive_gate(plan)["status"], "pending")
+        self.assertEqual(archive_gate({"creates": [], "deletes": [], "skipped": []})["status"], "clean")
+
 
 def archive_fields_envelope_names():
     return [f["name"] for f in archive_fields_envelope()["data"]["fields"]]

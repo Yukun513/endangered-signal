@@ -15,7 +15,7 @@ import unittest
 
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
-from snapshot import core, run, writer  # noqa: E402
+from snapshot import backtest, core, run, writer  # noqa: E402
 
 
 AS_OF = core.parse_as_of("2026-12-21")
@@ -330,6 +330,41 @@ class DeclaredFieldTests(unittest.TestCase):
         self.assertEqual(bad[0]["字段"], 12.0)
         self.assertEqual(bad[0]["明细"], 10)
 
+    def test_partial_judicial_counts_are_treated_as_unknown(self):
+        """2026-12-23 缺陷回归：四项只填一项且为 0，属「没查清」，不是「查清为零」。
+
+        旧实现按缺失补 0 计算，风险分与四项全 0 完全相同，零司法闸门也照样放行。
+        """
+        from snapshot import scoring
+
+        as_of = core.parse_as_of("2026-12-23")
+        base = {"信号源": "SRC票交所", "信号日期": "2026-12-01", "窗口状态": "可触达"}
+        all_zero = dict(base, 司法标签="执x0；终x0；失x0；限x0")
+        partial = dict(base, 司法标签="执x0；终缺失；失缺失；限缺失")
+        unknown = dict(base, 司法标签=None)
+
+        self.assertEqual(scoring.judicial_coverage(all_zero["司法标签"]), 4)
+        self.assertEqual(scoring.judicial_coverage(partial["司法标签"]), 1)
+        # 部分缺失必须与「完全未查」同档，且不得等于「查清为零」
+        self.assertNotEqual(
+            scoring.risk_score(partial, as_of), scoring.risk_score(all_zero, as_of)
+        )
+        self.assertEqual(
+            scoring.risk_score(partial, as_of), scoring.risk_score(unknown, as_of)
+        )
+
+    def test_partial_judicial_with_real_counts_keeps_active_risk(self):
+        """缺项但已知计数 >0：有司法记录的事实成立，不能因缺项降级为未查。"""
+        from snapshot import scoring
+
+        as_of = core.parse_as_of("2026-12-23")
+        base = {"信号源": "SRC票交所", "信号日期": "2026-12-01", "窗口状态": "可触达"}
+        partial = dict(base, 司法标签="执x8；终缺失；失缺失；限缺失")
+        unknown = dict(base, 司法标签=None)
+        self.assertGreater(
+            scoring.risk_score(partial, as_of), scoring.risk_score(unknown, as_of)
+        )
+
     def test_group_member_is_marked_when_group_key_in_lineup(self):
         member = row("重庆百盐实业有限公司")
         member["集团归属"] = "白盐系"
@@ -344,6 +379,58 @@ class DeclaredFieldTests(unittest.TestCase):
 
 class BacktestAndPointInTimeTests(unittest.TestCase):
     """04 表历史回测与防未来信息泄漏测试。"""
+
+    def test_latest_lineup_excludes_future_ledger_when_as_of_given(self):
+        """2026-12-23 缺陷回归：回补历史快照不得读取未来的上榜名单。
+
+        旧实现恒取 issue_date 最新的一期，等于把未来标签写进历史快照，
+        回测的提前预警因此被高估。
+        """
+        tmp = tempfile.mkdtemp(prefix="ledger-")
+        try:
+            ledger_dir = os.path.join(tmp, "ledger")
+            os.makedirs(ledger_dir)
+            for name, issue, keys in (
+                ("a.json", "2026-11-26", ["历史甲"]),
+                ("b.json", "2026-12-17", ["未来乙"]),
+            ):
+                with open(os.path.join(ledger_dir, name), "w", encoding="utf-8") as fh:
+                    json.dump(
+                        {"issue_date": issue, "list_keys": keys, "watch_keys": keys},
+                        fh,
+                        ensure_ascii=False,
+                    )
+            names, issue = run.latest_lineup(tmp, as_of="2026-11-26")
+            self.assertEqual(issue, "2026-11-26")
+            self.assertEqual(names, {"历史甲"})
+
+            # 不传 as_of 时仍取最新（原有行为不变）
+            names_all, issue_all = run.latest_lineup(tmp)
+            self.assertEqual(issue_all, "2026-12-17")
+            self.assertEqual(names_all, {"未来乙"})
+
+            # 回补日期早于任何账本 → 空集，宁缺勿假
+            empty, none_issue = run.latest_lineup(tmp, as_of="2026-01-01")
+            self.assertEqual(empty, set())
+            self.assertIsNone(none_issue)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_latest_watch_respects_as_of_limit(self):
+        tmp = tempfile.mkdtemp(prefix="ledger-w-")
+        try:
+            ledger_dir = os.path.join(tmp, "ledger")
+            os.makedirs(ledger_dir)
+            with open(os.path.join(ledger_dir, "x.json"), "w", encoding="utf-8") as fh:
+                json.dump(
+                    {"issue_date": "2026-12-17", "list_keys": [], "watch_keys": ["观察甲"]},
+                    fh,
+                    ensure_ascii=False,
+                )
+            self.assertEqual(run.latest_watch(tmp, as_of="2026-12-01"), set())
+            self.assertEqual(run.latest_watch(tmp, as_of="2026-12-17"), {"观察甲"})
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
     def test_score_one_freezes_point_in_time_fields_and_roundtrips(self):
         r = row(
@@ -450,6 +537,71 @@ class BacktestAndPointInTimeTests(unittest.TestCase):
         self.assertEqual(report["cohort"]["negatives"], 1)
         self.assertEqual(report["metrics"]["early_recall"], 0.25)
         self.assertEqual(report["metrics"]["median_lead_days"], 49.0)
+
+    def test_positive_with_uscc_is_not_counted_as_negative_by_name(self):
+        """2026-12-23 缺陷回归：事件有 USCC、快照只有名称时，同一家企业曾被算两次。
+
+        evaluate_event 能正确判 true_early_warning，但正样本键只有 USCC，
+        该企业又以 NAME: 落进负样本池被当成误报，精确率被系统性低估。
+        """
+        snapshots = [
+            {
+                "记录类型": "明细",
+                "企业名": "单键错配公司",
+                "快照日期": "2026-12-01",
+                "风险分": 90.0,
+                "排名": 1,
+                "是否进周报名单": False,
+                "构成明细": "综合90；窗口[可触达]；信号日2026-11-01；查核日2026-12-01",
+            },
+            {
+                "记录类型": "明细",
+                "企业名": "真正干净公司",
+                "快照日期": "2026-12-01",
+                "风险分": 10.0,
+                "排名": 2,
+                "是否进周报名单": False,
+                "构成明细": "综合10；窗口[可触达]；信号日2026-11-01；查核日2026-12-01",
+            },
+        ]
+        events = [
+            {
+                "企业名": "单键错配公司",
+                "统一社会信用代码": "91500000TEST000001",
+                "破产事件日期": "2026-12-20",
+                "事件类型": "破产审查",
+            }
+        ]
+        report = backtest.run_backtest(snapshots, events, top_k=1)
+        self.assertEqual(report["counts"]["true_early_warning"], 1)
+        self.assertEqual(report["cohort"]["negatives"], 1)
+        self.assertEqual(report["metrics"]["early_precision"], 1.0)
+
+    def test_same_entity_appearing_with_and_without_uscc_is_not_double_counted(self):
+        """同一企业两期快照（一期有 USCC、一期只有名称）在分母里只算一家。"""
+        snapshots = [
+            {
+                "记录类型": "明细",
+                "企业名": "跨期公司",
+                "统一社会信用代码": "91500000CROSS001",
+                "快照日期": "2026-11-24",
+                "风险分": 30.0,
+                "排名": 8,
+                "是否进周报名单": False,
+                "构成明细": "综合30；窗口[可触达]；信号日2026-11-01；查核日2026-11-24",
+            },
+            {
+                "记录类型": "明细",
+                "企业名": "跨期公司",
+                "快照日期": "2026-12-01",
+                "风险分": 35.0,
+                "排名": 7,
+                "是否进周报名单": False,
+                "构成明细": "综合35；窗口[可触达]；信号日2026-11-01；查核日2026-12-01",
+            },
+        ]
+        report = backtest.run_backtest(snapshots, [], top_k=20)
+        self.assertEqual(report["cohort"]["universe_entities"], 1)
 
 
 if __name__ == "__main__":

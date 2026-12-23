@@ -757,6 +757,17 @@ def archive_write_command(
             raise StateError("archive_plan.json missing; run archive-plan first")
         plan = read_json(plan_path)
         if not plan.get("creates"):
+            # 2026-12-23 修复：本批注销/吊销企业在 03 里已存在（同名跳过创建），
+            # 此时仍必须推进到 archived 状态，否则 archive-purge 会因状态不符而拒绝，
+            # 01 主表里的记录永远删不掉。无所建记录 → archive_count 记 0。
+            if plan.get("deletes"):
+                store.set_state("archived", archive_count=0)
+                return {
+                    "ok": True,
+                    "created": 0,
+                    "skipped": len(plan.get("skipped") or []),
+                    "next": "archive-purge",
+                }
             return {"ok": True, "created": 0, "skipped": len(plan.get("skipped") or [])}
         store.set_state("archiving")
         payload = build_create_payload(plan)
@@ -835,12 +846,24 @@ def archive_purge_command(
         if manifest["state"] != "archived":
             raise StateError(f"archive-purge requires archived state, got {manifest['state']}")
         plan = read_json(store.run_dir / "archive_plan.json")
-        verification = read_json(store.run_dir / "archive_verification.json")
-        ok_rows = [r for r in verification["rows"] if r.get("ok")]
-        if len(ok_rows) != len(plan["creates"]):
+        verification_path = store.run_dir / "archive_verification.json"
+        # 2026-12-23：creates 为空（全部已在 03）时 archive-write 不产生回读文件，
+        # 旧实现会让 purge 在这里抛 FileNotFoundError，把「本来能删」的路径变成崩溃。
+        verification = (
+            read_json(verification_path) if verification_path.exists() else {"rows": []}
+        )
+        ok_rows = [r for r in verification.get("rows") or [] if r.get("ok")]
+        if len(ok_rows) != len(plan.get("creates") or []):
             raise StateError("03 未全部建成功，拒绝删 01")
         by_rid = {r["rid01"]: r for r in ok_rows}
-        entries = [{"rid": e["rid"], "name": e["name"]} for e in plan["deletes"] if e["rid"] in by_rid]
+        # 2026-12-23：03 中已存在同名记录（reused_archive）的条目没有新建回读行，
+        # 但归档事实在 archive-plan 阶段已核对过（03 同名记录存在），允许一并删除。
+        reused = {e["rid"] for e in plan.get("deletes") or [] if e.get("reused_archive")}
+        entries = [
+            {"rid": e["rid"], "name": e["name"]}
+            for e in plan["deletes"]
+            if e["rid"] in by_rid or e["rid"] in reused
+        ]
         if not entries:
             raise StateError("no deletable records in archive plan")
         # 删前逐条确认 01 仍是注销/吊销，避免删掉已被他人改回存续的记录
@@ -1099,7 +1122,22 @@ def _archive_gate_for(store: RunStore) -> dict[str, Any]:
       3. 没有 plan 时按 payload 里的存续状态兜底判断 → 有注销/吊销即 pending
     """
     state = store.manifest()["state"]
-    if state in ("archived", "archive_done"):
+    if state == "archive_done":
+        return {"status": "done", "pending": 0, "message": "归档已完成"}
+    if state == "archived":
+        # 2026-12-23 修复：archived 只代表「03 已建好」，01 尚未删除。
+        # 旧实现把它当 done，于是 archive-purge 被跳过、01 残留却在通知里报成功。
+        # 判据全部落在本地文件：只有真的产生了删除响应才算闭环。
+        if (store.run_dir / "archive_delete_response.json").exists():
+            return {"status": "done", "pending": 0, "message": "归档已完成"}
+        plan_path = store.run_dir / "archive_plan.json"
+        plan = read_json(plan_path) if plan_path.exists() else {}
+        if plan.get("deletes"):
+            return {
+                "status": "pending",
+                "pending": len(plan["deletes"]),
+                "message": f"03 已建好，但 01 还有{len(plan['deletes'])}家未删除，请执行 archive-purge",
+            }
         return {"status": "done", "pending": 0, "message": "归档已完成"}
 
     plan_path = store.run_dir / "archive_plan.json"

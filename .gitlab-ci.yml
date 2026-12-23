@@ -14,18 +14,21 @@ test:query:
   stage: test
   tags: [az15]
   script:
-    - python3 -X utf8 -m unittest discover -s query/tests -p 'test_offline.py'
+    # 2026-12-23：此前只跑 test_offline.py，编排器（test_orchestrate.py）从未进 CI，
+    # 因此「select 输出解析失败」这类缺陷可以长期带着绿灯提交。
+    - python3 -X utf8 -m unittest discover -s query/tests -p 'test_*.py'
 
 test:weekly:
   stage: test
   tags: [az15]
   script:
-    - python3 -X utf8 -m unittest discover -s weekly/tests -p 'test_weekly_local.py'
+    # 2026-12-23：此前只跑 test_weekly_local.py，回测与 Point-in-Time 测试
+    # （test_snapshot.py）从未进 CI，恰好漏掉分数与防泄漏相关的全部断言。
+    - python3 -X utf8 -m unittest discover -s weekly/tests -p 'test_*.py'
 
 test:qcc-js:
   stage: test
   tags: [macmini]
-  allow_failure: true
   script:
     - node -v
     - node --test query/tests/test_qcc_scripts.js

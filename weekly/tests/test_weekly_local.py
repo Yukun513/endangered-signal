@@ -23,6 +23,58 @@ AS_OF = wl.parse_as_of("2026-11-26T16:00:00+08:00")
 FIXTURE = ROOT / "fixtures" / "synthetic_pool.json"
 
 
+class OfflineSnapshotWriter:
+    """04 快照通道的纯内存替身：离线测试绝不允许触达真实 lark-cli。
+
+    2026-12-23 修复：此前 `_snapshot_after_send` 直接 import `snapshot.writer`
+    并调用它，测试注入的 fake process_runner 只覆盖了周报主链路。结果部分
+    `execute_weekly` 用例会真的去调本机 `lark-cli`：在本机只是拿到 NOTEXIST，
+    但若在配置完整的生产机上跑同一套测试，会读真实 04 表、甚至写入。
+
+    这里既作为可注入的替身，也用于模块级兜底（见 `_install_offline_guard`）。
+    """
+
+    def __init__(self):
+        self.created: list[dict] = []
+        self.batches: set[str] = set()
+
+    def fetch_all(self, *args, **kwargs):
+        return []
+
+    def existing_batches(self, *args, **kwargs):
+        return set(self.batches)
+
+    def create_records(self, records, *, live=False, **kwargs):
+        self.created.extend(records)
+        self.batches |= {str(r.get("快照批次")) for r in records if r.get("快照批次")}
+        return [f"recSNAP{i:05d}" for i in range(len(records))]
+
+    def verify_sample(self, created, records, **kwargs):
+        return [{"rid": rid, "ok": True, "problems": []} for rid in created]
+
+
+def _install_offline_guard() -> None:
+    """把默认快照通道换成离线替身，任何用例都无法绕过。
+
+    只做「默认值替换」：显式传入 writer_module 的用例仍可用自己的替身。
+    """
+    original = wl._snapshot_after_send
+
+    def guarded(as_of, ledger, *, adhoc, records=None, writer_module=None):
+        return original(
+            as_of,
+            ledger,
+            adhoc=adhoc,
+            records=records,
+            writer_module=writer_module or OfflineSnapshotWriter(),
+        )
+
+    wl._snapshot_after_send = guarded
+
+
+_install_offline_guard()
+
+
 def fixture_records():
     return wl.load_fixture([FIXTURE])
 
@@ -1144,6 +1196,30 @@ class ZeroJudicialGateTests(unittest.TestCase):
         self.assertFalse(wl.has_judicial_numbers(rec))
         self.assertFalse(wl.is_known_zero_judicial(rec))
 
+    def test_partial_counts_are_not_zero_judicial(self):
+        """2026-12-23 缺陷回归：四项只填了一项（且为 0）时，属于没查清而非干净。
+
+        旧判据 has_judicial_numbers 只问「有没有任意一项」，于是
+        「执x0；终缺失；失缺失；限缺失」也通过零司法门槛被移出主榜。
+        """
+        rec = self._record("半查有限公司", 司法标签="执x0；终缺失；失缺失；限缺失")
+        self.assertEqual(wl.judicial_item_count(rec), 1)
+        self.assertTrue(wl.has_judicial_numbers(rec))  # 确实解析出了一项
+        self.assertFalse(wl.is_known_zero_judicial(rec), "缺项不得判为零司法")
+
+    def test_partial_counts_do_not_produce_all_zero_observation(self):
+        rec = self._record("半查有限公司", 司法标签="执x0；终缺失；失缺失；限缺失")
+        report = wl.finalize_report(wl.build_report([rec], AS_OF))
+        zero_obs = [o for o in report.observations if o["kind"] == "zero_judicial"]
+        self.assertNotIn("半查有限公司", [o["name"] for o in zero_obs])
+
+    def test_partial_counts_with_real_signal_still_keeps_risk(self):
+        """缺项但已知计数 >0：有司法记录这件事成立，不能因缺项降级成未查。"""
+        rec = self._record("半查有案有限公司", 司法标签="执x8；终缺失；失缺失；限缺失")
+        self.assertEqual(wl.judicial_item_count(rec), 1)
+        self.assertTrue(wl.has_judicial_signal(rec))
+        self.assertFalse(wl.is_known_zero_judicial(rec))
+
     def test_any_judicial_signal_passes_the_gate(self):
         for tags in ("执x1；终x0；失x0；限x0", "执x0；终x0；失x1；限x0", "执x0；终x0；失x0；限x1"):
             rec = self._record("有司法有限公司", 司法标签=tags)
@@ -1858,7 +1934,9 @@ class SnapshotHookTests(unittest.TestCase):
         import inspect
 
         src = inspect.getsource(wl.execute_weekly)
-        self.assertIn("_snapshot_after_send(as_of, ledger, adhoc=adhoc)", src)
+        # 2026-12-23：签名扩展为带 frozen 输入与 writer 注入，断言收窄到关键契约。
+        self.assertIn("_snapshot_after_send(", src)
+        self.assertIn("adhoc=adhoc", src)
 
     def test_existing_batch_is_not_rewritten(self):
         """批次 20261221 已写过：应跳过而不是重建。"""
@@ -1878,21 +1956,16 @@ class SnapshotHookTests(unittest.TestCase):
         """模拟读表故障：必须返回 ok=False，而不是把异常抛给周报。"""
         import datetime as dt
 
-        from snapshot import writer
+        class BrokenWriter(OfflineSnapshotWriter):
+            def existing_batches(self, *args, **kwargs):
+                raise RuntimeError("模拟网络故障")
 
-        original = writer.fetch_all
-        def boom(*args, **kwargs):
-            raise RuntimeError("模拟网络故障")
-
-        writer.fetch_all = boom
-        try:
-            got = wl._snapshot_after_send(
-                dt.datetime(2026, 12, 24, 16, 0),
-                {"report_kind": "weekly_report", "issue_date": "2026-12-24", "list_keys": []},
-                adhoc=False,
-            )
-        finally:
-            writer.fetch_all = original
+        got = wl._snapshot_after_send(
+            dt.datetime(2026, 12, 24, 16, 0),
+            {"report_kind": "weekly_report", "issue_date": "2026-12-24", "list_keys": []},
+            adhoc=False,
+            writer_module=BrokenWriter(),
+        )
         self.assertFalse(got.get("ok"))
         self.assertIn("模拟网络故障", got.get("error", ""))
 

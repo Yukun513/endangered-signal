@@ -45,13 +45,31 @@ def load_from_live() -> list[dict]:
     return writer.fetch_all(TABLE_01)
 
 
-def latest_lineup(state_dir: str) -> tuple[set[str], str | None]:
-    """从最新一期周报账本读「本周上榜名单」。
+def latest_lineup(state_dir: str, *, as_of: str | None = None) -> tuple[set[str], str | None]:
+    """从周报账本读「本周上榜名单」。
 
     周报把名单存在 state/ledger/*.json 的 list_keys。按 issue_date 取最新一条，
     这样快照里的「是否进周报名单」就是真实的，而不是调用方随手给的。
     读不到就返回空集——宁可标 False，也不猜一份假名单。
+
+    2026-12-23 修复 Point-in-Time 泄漏：`--as-of` 回补历史快照时，旧实现仍取
+    **最新一期**账本，等于把未来的上榜标签写进历史快照，回测因此偏高。
+    传入 as_of 后只接受 issue_date <= as_of 的账本；没有则返回空集（宁缺勿假）。
     """
+    return _latest_ledger_field(state_dir, "list_keys", as_of=as_of)
+
+
+def latest_watch(state_dir: str, *, as_of: str | None = None) -> set[str]:
+    """从周报账本读「本期观察区名单」（watch_keys），读不到返回空集。
+
+    同 latest_lineup：as_of 限定时不得读取其后的账本。
+    """
+    return _latest_ledger_field(state_dir, "watch_keys", as_of=as_of)[0]
+
+
+def _latest_ledger_field(
+    state_dir: str, field: str, *, as_of: str | None = None
+) -> tuple[set[str], str | None]:
     ledger_dir = os.path.join(state_dir, "ledger")
     if not os.path.isdir(ledger_dir):
         return set(), None
@@ -66,36 +84,15 @@ def latest_lineup(state_dir: str) -> tuple[set[str], str | None]:
         except (OSError, json.JSONDecodeError):
             continue
         issue = str(data.get("issue_date") or "")
-        keys = data.get("list_keys") or []
+        keys = data.get(field) or []
         if not issue or not isinstance(keys, list):
+            continue
+        if as_of and issue > as_of:
+            # 未来账本：回补历史时绝不能拿它当当期标签。
             continue
         if best is None or issue > best[0]:
             best = (issue, {str(k).strip() for k in keys if str(k).strip()})
     return (best[1], best[0]) if best else (set(), None)
-
-
-def latest_watch(state_dir: str) -> set[str]:
-    """从最新一期周报账本读「本期观察区名单」（watch_keys），读不到返回空集。"""
-    ledger_dir = os.path.join(state_dir, "ledger")
-    if not os.path.isdir(ledger_dir):
-        return set()
-    best = None
-    for name in os.listdir(ledger_dir):
-        if not name.endswith(".json"):
-            continue
-        path = os.path.join(ledger_dir, name)
-        try:
-            with open(path, encoding="utf-8") as fh:
-                data = json.load(fh)
-        except (OSError, json.JSONDecodeError):
-            continue
-        issue = str(data.get("issue_date") or "")
-        keys = data.get("watch_keys") or []
-        if not issue or not isinstance(keys, list):
-            continue
-        if best is None or issue > best[0]:
-            best = (issue, {str(k).strip() for k in keys if str(k).strip()})
-    return best[1] if best else set()
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -125,8 +122,10 @@ def main(argv: list[str] | None = None) -> int:
         print("01 表为空，无可快照内容", file=sys.stderr)
         return 1
 
-    lineup, issue = latest_lineup(args.state_dir)
-    watch = latest_watch(args.state_dir)
+    # 回补历史时（--as-of 早于今天）只能用当期或更早的账本，防止未来标签入库。
+    as_of_limit = as_of.date().isoformat()
+    lineup, issue = latest_lineup(args.state_dir, as_of=as_of_limit)
+    watch = latest_watch(args.state_dir, as_of=as_of_limit)
     scored = core.rank_all([core.score_one(row, as_of) for row in rows])
     details = core.build_detail_records(
         scored, batch=batch, as_of=as_of, lineup_names=lineup, watch_names=watch

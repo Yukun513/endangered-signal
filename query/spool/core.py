@@ -964,22 +964,29 @@ def archive_gate(plan: Optional[dict[str, Any]]) -> dict[str, Any]:
       clean     该批没有注销/吊销，可直接收尾
       pending   有应归档记录但归档还没做完，禁止收尾
       done      有应归档记录且已全部处理（建成功或已跳过）
+
+    2026-12-23 修复：`already_in_archive` 的跳过项现在**同时**带 deletes，
+    所以「跳过」不再等于「已闭环」——只有 01 上也确实没有待删记录才算 done。
     """
     if not plan:
         return {"status": "pending", "pending": 0, "message": "归档计划未生成"}
     creates = plan.get("creates") or []
+    deletes = plan.get("deletes") or []
     skipped = plan.get("skipped") or []
-    if not creates and not skipped:
+    if not creates and not skipped and not deletes:
         return {"status": "clean", "pending": 0, "message": "本批无注销/吊销"}
-    if creates:
-        names = "、".join(c.get("name") or c.get("rid", "?") for c in creates[:5])
-        more = f" 等{len(creates)}家" if len(creates) > 5 else ""
+    if creates or deletes:
+        names = "、".join(
+            (c.get("name") or c.get("rid", "?")) for c in (creates or deletes)[:5]
+        )
+        total = len(creates) + (len(deletes) if not creates else 0)
+        more = f" 等{total}家" if total > 5 else ""
         return {
             "status": "pending",
-            "pending": len(creates),
-            "message": f"本批有{len(creates)}家待归档出池：{names}{more}",
+            "pending": total,
+            "message": f"本批有{total}家待归档出池：{names}{more}",
         }
-    return {"status": "done", "pending": 0, "message": f"{len(skipped)}家已在03归档，无需重建"}
+    return {"status": "done", "pending": 0, "message": f"{len(skipped)}家已在03归档且01无待删记录"}
 
 
 def normalize_datetime(value: Any) -> Optional[str]:
@@ -1108,7 +1115,14 @@ def archive_plan(
         fields = build_archive_fields(source, reason=reason, mmdd=mmdd)
         name = fields["债务人"]
         if name in seen_names:
-            skipped.append({"rid": rid, "name": name, "reason": "already_in_archive"})
+            # 2026-12-23 修复：同名企业已在 03，不再重建记录是对的；但 01 上的这条
+            # 记录同样必须删掉，否则历史批次会永远留在主表里参与排序与占位。
+            # 旧实现只记 skipped、不产出 deletes，闸门还判 done，于是「已归档」的
+            # 企业天天被重查、主表越积越脏，而日志显示一切正常。
+            skipped.append(
+                {"rid": rid, "name": name, "reason": "already_in_archive", "delete": True}
+            )
+            deletes.append({"rid": rid, "name": name, "reason": reason, "reused_archive": True})
             continue
         creates.append({"rid": rid, "name": name, "reason": reason, "fields": fields})
         deletes.append({"rid": rid, "name": name, "reason": reason})
