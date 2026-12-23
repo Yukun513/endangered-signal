@@ -287,7 +287,7 @@
 
 - 基线 Commit：`8d268d8`（`main`，与 `origin/main` 一致）
 - 本轮代码提交：`90ab105`（提交信息 `fix: 修复编排器/归档闭环/司法三态/回测对齐/快照 PIT 五组高危缺陷并隔离测试 IO`，13 个文件，+681/−93）
-- 本轮文档提交：见 `git log -n 1`（记忆文档同步，提交信息 `docs: 同步第二轮审查的记忆文档（SESSION_LOG/ISSUE_LOG/DECISION_LOG/CURRENT_STATUS/KNOWN_ISSUES/TEST_STATUS/ARCHITECTURE/BUSINESS_LOGIC/HANDOFF）`）
+- 本轮文档提交：`0c8c137`（提交信息 `docs: 同步第二轮审查的记忆文档（SESSION_LOG/ISSUE_LOG/DECISION_LOG/CURRENT_STATUS/KNOWN_ISSUES/TEST_STATUS/ARCHITECTURE/BUSINESS_LOGIC/HANDOFF）`，10 个文件，+385/−79）
 - 是否提交：是
 - 是否推送：是（推送至 `origin/main`）
 - 未提交修改：无

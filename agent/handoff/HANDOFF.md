@@ -8,7 +8,7 @@
 - **工作分支**：`main`
 - **前序 Commit**：`70e8546`（业务与架构修复）、`1a012bb`（04 表回测增强与 `agent/` 主文档）、`8899da3`（`.gitignore` 放行 `agent/logs/`）、`8d268d8`（README 同步与根 README 脱敏）
 - **本轮代码 Commit**：`90ab105`
-- **本轮文档 Commit**：见 `git log -n 1`（记忆文档：SESSION_LOG/ISSUE_LOG/DECISION_LOG/CURRENT_STATUS/KNOWN_ISSUES/TEST_STATUS/ARCHITECTURE/BUSINESS_LOGIC/HANDOFF）
+- **本轮文档 Commit**：`0c8c137`
 - **是否已推送**：是（`origin/main`）
 
 ---
