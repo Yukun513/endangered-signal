@@ -6,8 +6,8 @@
 - **交接日期**：2026-12-23
 - **对应 Session ID**：`20261223-Antigravity-001`
 - **工作分支**：`main`
-- **前序代码修复 Commit**：`70e8546`（已推送 GitHub `main`）
-- **本轮 Commit**：见 `git log -n 1`（包含 04 表回测引擎升级与 `agent/` 共享记忆中枢）
+- **前序代码修复 Commit**：`70e8546`（业务与架构修复，已推送 `main`）、`1a012bb`（04 表回测增强与 `agent/` 主文档，已推送 `main`）
+- **本轮补充 Commit**：见 `git log -n 1`（`.gitignore` 放行 `agent/logs/` 并入库永久日志体系）
 
 ---
 

@@ -2,6 +2,8 @@
 runs/
 state/
 logs/
+!agent/logs/
+!agent/logs/**
 reports/
 dry-run/
 
