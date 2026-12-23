@@ -127,7 +127,7 @@
 
   <!-- ③ → ⑤ -->
   <path d="M 368 166 H 409" fill="none" stroke="#475569" stroke-width="1.5" marker-end="url(#arr-solid)"/>
-  <text x="371" y="159" class="lbl">注销/吊销</text>
+  <text x="370" y="159" class="lbl" font-size="8.8">注销/吊销</text>
 
   <!-- ④ 分叉到 ⑦（上支）和 ⑥（中支） -->
   <path d="M 586 52 H 608 V 47 H 633" fill="none" stroke="#1f7a4d" stroke-width="1.6" marker-end="url(#arr-green)"/>
