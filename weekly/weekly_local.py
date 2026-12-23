@@ -3452,10 +3452,11 @@ def _snapshot_after_send(
         if not rows:
             return {"ok": False, "error": "01 表为空"}
         lineup, issue = _lineup_from_ledger(ledger)
+        watch = _watch_from_ledger(ledger)
         scored = snap_core.rank_all([snap_core.score_one(r, as_of) for r in rows])
         records = (
             snap_core.build_detail_records(
-                scored, batch=batch, as_of=as_of, lineup_names=lineup
+                scored, batch=batch, as_of=as_of, lineup_names=lineup, watch_names=watch
             )
             + [snap_core.build_summary_record(scored, batch=batch, as_of=as_of)]
         )
@@ -3470,6 +3471,7 @@ def _snapshot_after_send(
             "written": len(created),
             "lineup_from": issue,
             "lineup_size": len(lineup),
+            "watch_size": len(watch),
         }
     except Exception as exc:  # 快照是附加动作，任何异常都不得拖垮周报
         return {"ok": False, "error": f"{type(exc).__name__}: {exc}"}
@@ -3480,6 +3482,12 @@ def _lineup_from_ledger(ledger: dict[str, Any]) -> tuple[set[str], str | None]:
     keys = ledger.get("list_keys") or []
     names = {str(k).strip() for k in keys if str(k).strip()}
     return names, str(ledger.get("issue_date") or "") or None
+
+
+def _watch_from_ledger(ledger: dict[str, Any]) -> set[str]:
+    """本期观察区名单直接取当次账本（含破产申请/零司法/存疑观察行）。"""
+    keys = ledger.get("watch_keys") or []
+    return {str(k).strip() for k in keys if str(k).strip()}
 
 
 def _send_dm(
@@ -3664,6 +3672,11 @@ def execute_weekly(
                 _atomic_write_text(artifacts / xml_filename, report.xml + "\n")
                 summary = report.summary
                 list_keys = report.list_keys
+                watch_keys = [
+                    str(obs.get("name") or "").strip()
+                    for obs in (report.observations or [])
+                    if str(obs.get("name") or "").strip()
+                ]
                 report_kind = "weekly_report"
                 ledger = _transition(
                     ledger_path,
@@ -3673,6 +3686,7 @@ def execute_weekly(
                     xml_filename=xml_filename,
                     summary=summary,
                     list_keys=list_keys,
+                    watch_keys=watch_keys,
                     candidate_count=len(report.candidates),
                     manual_snapshot_groups=report.override_groups,
                     short_mode=report.short_mode,

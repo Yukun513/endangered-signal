@@ -74,6 +74,30 @@ def latest_lineup(state_dir: str) -> tuple[set[str], str | None]:
     return (best[1], best[0]) if best else (set(), None)
 
 
+def latest_watch(state_dir: str) -> set[str]:
+    """从最新一期周报账本读「本期观察区名单」（watch_keys），读不到返回空集。"""
+    ledger_dir = os.path.join(state_dir, "ledger")
+    if not os.path.isdir(ledger_dir):
+        return set()
+    best = None
+    for name in os.listdir(ledger_dir):
+        if not name.endswith(".json"):
+            continue
+        path = os.path.join(ledger_dir, name)
+        try:
+            with open(path, encoding="utf-8") as fh:
+                data = json.load(fh)
+        except (OSError, json.JSONDecodeError):
+            continue
+        issue = str(data.get("issue_date") or "")
+        keys = data.get("watch_keys") or []
+        if not issue or not isinstance(keys, list):
+            continue
+        if best is None or issue > best[0]:
+            best = (issue, {str(k).strip() for k in keys if str(k).strip()})
+    return best[1] if best else set()
+
+
 def main(argv: list[str] | None = None) -> int:
     ap = argparse.ArgumentParser(description="04 分数快照")
     ap.add_argument("--as-of", dest="as_of", help="快照基准日 YYYY-MM-DD，默认今天")
@@ -102,9 +126,10 @@ def main(argv: list[str] | None = None) -> int:
         return 1
 
     lineup, issue = latest_lineup(args.state_dir)
+    watch = latest_watch(args.state_dir)
     scored = core.rank_all([core.score_one(row, as_of) for row in rows])
     details = core.build_detail_records(
-        scored, batch=batch, as_of=as_of, lineup_names=lineup
+        scored, batch=batch, as_of=as_of, lineup_names=lineup, watch_names=watch
     )
     summary = core.build_summary_record(scored, batch=batch, as_of=as_of)
     gap = core.build_gap_record(scored, batch=batch, as_of=as_of)
@@ -123,6 +148,7 @@ def main(argv: list[str] | None = None) -> int:
         "lineup_from": issue,
         "lineup_size": len(lineup),
         "lineup_marked": sum(1 for r in details if r.get("是否进周报名单")),
+        "watch_marked": sum(1 for r in details if r.get("是否在观察区")),
         "mean": stat["mean"],
         "median": stat["median"],
         "p25": stat["p25"],

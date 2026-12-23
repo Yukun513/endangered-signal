@@ -28,9 +28,23 @@ import re
 from typing import Any, Optional
 
 try:
-    from .scoring import opp_score, risk_score, total_score
+    from .scoring import (
+        classify_source,
+        cross_count,
+        opp_score,
+        risk_score,
+        tax_notices,
+        total_score,
+    )
 except ImportError:  # 允许单文件直接运行
-    from scoring import opp_score, risk_score, total_score  # type: ignore
+    from scoring import (  # type: ignore
+        classify_source,
+        cross_count,
+        opp_score,
+        risk_score,
+        tax_notices,
+        total_score,
+    )
 
 try:
     from ..runtime import runtime_config
@@ -66,6 +80,19 @@ FIELD_TYPES = {
     "缺口周数": "number",
     "备注": "text",
 }
+
+# 04 表二期回测扩展建议字段（未入实时 FIELD_TYPES，避免在飞书表未加列前打挂写入）。
+OPTIONAL_BACKTEST_FIELDS = {
+    "综合分": "number",
+    "首次发现日期": "datetime",
+    "样本类型": "select",        # 正样本 / 负样本 / 对照组 / 待定
+    "破产事件日期": "datetime",  # 破产审查/预重整/受理裁定首次公开日
+    "事件类型": "select",        # 预重整 / 破产审查 / 破产重整 / 破产清算 / 和解
+    "提前预警天数": "number",    # 破产事件日期 - 首次达标预警快照日期
+    "是否有效提前预警": "checkbox",
+}
+
+_BANKRUPTCY_RE = re.compile(r"破产(?:申请|审查案件|案件|审查)\s*[:：]?\s*(\d+)")
 
 
 # ---------------------------------------------------------------------------
@@ -150,16 +177,57 @@ def percentile(values: list[float], q: float) -> Optional[float]:
     return round(ordered[low] * (1 - frac) + ordered[high] * frac, 2)
 
 
+def _date_iso(value: Any) -> str:
+    raw = cell(value)
+    if not raw:
+        return ""
+    m = re.match(r"^(\d{4}-\d{2}-\d{2})", raw)
+    return m.group(1) if m else raw
+
+
+def _latest_bankruptcy_count(row: dict[str, Any]) -> Optional[int]:
+    direct = row.get("破产申请")
+    if isinstance(direct, (int, float)) and not isinstance(direct, bool):
+        return int(direct)
+    notes = cell(row.get("历史备注")) + "\n" + cell(row.get("跟进记录"))
+    matches = _BANKRUPTCY_RE.findall(notes)
+    return int(matches[-1]) if matches else None
+
+
+def parse_detail_snapshot(detail: str) -> dict[str, Any]:
+    """从 04 表 `构成明细` 文本反解当期冻结的 Point-in-Time 状态，供历史回测与防泄漏校验。"""
+    text = cell(detail)
+    out: dict[str, Any] = {}
+    if m := re.search(r"综合([0-9]+(?:\.[0-9]+)?)", text):
+        out["total"] = float(m.group(1))
+    if m := re.search(r"信号日(\d{4}-\d{2}-\d{2})", text):
+        out["signal_date"] = m.group(1)
+    if m := re.search(r"查核日(\d{4}-\d{2}-\d{2})", text):
+        out["check_date"] = m.group(1)
+    if m := re.search(r"窗口\[([^\]]+)\]", text):
+        out["window"] = m.group(1)
+    if m := re.search(r"来源\[([^\]]+)\]", text):
+        out["source"] = m.group(1)
+    if m := re.search(r"破产申请(\d+)", text):
+        out["bankruptcy_count"] = int(m.group(1))
+    if m := re.search(r"欠税(\d+)", text):
+        out["tax_count"] = int(m.group(1))
+    if m := re.search(r"交叉(\d+)源", text):
+        out["cross_count"] = int(m.group(1))
+    return out
+
+
 # ---------------------------------------------------------------------------
 # 计分
 # ---------------------------------------------------------------------------
 
 def score_one(row: dict[str, Any], as_of: dt.datetime) -> dict[str, Any]:
-    """算一家企业的三个分，并给出可追溯的构成明细。
+    """算一家企业的三个分，并给出可追溯、可用于防泄漏回测的 Point-in-Time 构成明细。
 
     机会分为空时按 2026-12-21 用户定版写 0，并在明细里标注，不静默变 0。
     """
     name = cell(row.get("债务人")) or cell(row.get("企业名"))
+    uscc = cell(row.get("统一社会信用代码")) or cell(row.get("信用代码")) or cell(row.get("uscc"))
     risk = risk_score(row, as_of)
     opp_raw = opp_score(row, as_of)
     opp_missing = opp_raw is None
@@ -171,14 +239,33 @@ def score_one(row: dict[str, Any], as_of: dt.datetime) -> dict[str, Any]:
     val = row.get("预估价值(亿)")
     clues_text = "未填" if not isinstance(clues, (int, float)) else str(int(clues))
     val_text = "未评" if not isinstance(val, (int, float)) else f"{val:g}亿"
+    src = classify_source(row)
+    win = cell(row.get("窗口状态")) or "未填"
+    sig_date = _date_iso(row.get("信号日期"))
+    chk_date = _date_iso(row.get("查核日期"))
+    po = _latest_bankruptcy_count(row)
+    tax = tax_notices(row)
+    xcnt = cross_count(row)
 
-    parts = [f"司法[{jud}]", f"线索{clues_text}", f"估值{val_text}"]
+    parts = [f"综合{total:g}" if total is not None else "综合未算", f"来源[{src}]", f"窗口[{win}]"]
+    if sig_date:
+        parts.append(f"信号日{sig_date}")
+    if chk_date:
+        parts.append(f"查核日{chk_date}")
+    parts.extend([f"司法[{jud}]", f"线索{clues_text}", f"估值{val_text}"])
+    if po is not None:
+        parts.append(f"破产申请{po}")
+    if tax is not None:
+        parts.append(f"欠税{tax}")
+    if xcnt >= 2:
+        parts.append(f"交叉{xcnt}源")
     if opp_missing:
         parts.append("无资产线索(机会分记0)")
     detail = "；".join(parts)
 
     return {
         "name": name,
+        "uscc": uscc,
         "group": cell(row.get("集团归属")),
         "rid": row.get("_rid"),
         "risk": risk,
@@ -257,8 +344,10 @@ def build_detail_records(
             "排名": item["rank"],
             "构成明细": item["detail"],
             "是否进周报名单": _in_lineup(item, lineup),
-            "是否在观察区": item["name"] in watch,
+            "是否在观察区": _in_lineup(item, watch),
         }
+        if item.get("uscc"):
+            record["统一社会信用代码"] = item["uscc"]
         if item["days"] is not None:
             record["在池天数"] = item["days"]
         out.append({k: v for k, v in record.items() if v is not None})

@@ -342,5 +342,115 @@ class DeclaredFieldTests(unittest.TestCase):
         self.assertFalse(marked["独立企业有限公司"])
 
 
+class BacktestAndPointInTimeTests(unittest.TestCase):
+    """04 表历史回测与防未来信息泄漏测试。"""
+
+    def test_score_one_freezes_point_in_time_fields_and_roundtrips(self):
+        r = row(
+            "成都甲公司",
+            clues=120,
+            val=15.0,
+            jud="执x8；终x3；失x1；限x4",
+            signal="2026-11-10T00:00:00.000+08:00",
+        )
+        r["统一社会信用代码"] = "91510100MA61234567"
+        r["查核日期"] = "2026-12-15"
+        r["欠税公告数"] = 4
+        r["跟进记录"] = "12-15查核(DSH)：破产申请0。"
+        item = core.score_one(r, AS_OF)
+        recs = core.build_detail_records(
+            core.rank_all([item]), batch="20261221", as_of=AS_OF, watch_names={"成都甲公司"}
+        )
+        rec = recs[0]
+        self.assertEqual(rec["统一社会信用代码"], "91510100MA61234567")
+        self.assertTrue(rec["是否在观察区"])
+        parsed = core.parse_detail_snapshot(rec["构成明细"])
+        self.assertEqual(parsed["signal_date"], "2026-11-10")
+        self.assertEqual(parsed["check_date"], "2026-12-15")
+        self.assertEqual(parsed["window"], "可触达")
+        self.assertEqual(parsed["bankruptcy_count"], 0)
+        self.assertEqual(parsed["tax_count"], 4)
+        self.assertEqual(parsed["cross_count"], 2)
+        self.assertAlmostEqual(parsed["total"], item["total"], places=2)
+
+    def test_backtest_distinguishes_early_warning_post_hoc_leakage_and_missed(self):
+        from snapshot import backtest
+
+        snapshots = [
+            # 正样本 A（真正提前预警）：2026-11-01 风险分 68，破产申请 0；2026-12-20 破产审查 → 提前 49 天
+            {
+                "记录类型": "明细",
+                "快照日期": "2026-11-01T00:00:00+08:00",
+                "企业名": "正样本提前公司",
+                "统一社会信用代码": "91510100AAA",
+                "风险分": 68.0,
+                "排名": 5,
+                "是否进周报名单": True,
+                "构成明细": "综合65；窗口[可触达]；信号日2026-10-15；查核日2026-10-30；破产申请0",
+            },
+            # 正样本 B（事后信息匹配）：破产前快照未达阈值，破产审查后或已有破产申请才命中
+            {
+                "记录类型": "明细",
+                "快照日期": "2026-11-01T00:00:00+08:00",
+                "企业名": "事后匹配公司",
+                "风险分": 30.0,
+                "排名": 150,
+                "是否进周报名单": False,
+                "构成明细": "综合30；窗口[可触达]；信号日2026-10-15；破产申请0",
+            },
+            {
+                "记录类型": "明细",
+                "快照日期": "2026-12-01T00:00:00+08:00",
+                "企业名": "事后匹配公司",
+                "风险分": 75.0,
+                "排名": 3,
+                "是否进周报名单": False,
+                "构成明细": "综合70；窗口[可触达]；信号日2026-10-15；破产申请1",
+            },
+            # 正样本 C（未来信息泄漏）：快照日期 2026-11-01 但信号日竟是 2026-12-01（未来时间戳）
+            {
+                "记录类型": "明细",
+                "快照日期": "2026-11-01T00:00:00+08:00",
+                "企业名": "泄漏样本公司",
+                "风险分": 82.0,
+                "排名": 1,
+                "是否进周报名单": True,
+                "构成明细": "综合80；窗口[可触达]；信号日2026-12-01；破产申请0",
+            },
+            # 负样本（对照组在池企业，未破产且未误报）
+            {
+                "记录类型": "明细",
+                "快照日期": "2026-11-01T00:00:00+08:00",
+                "企业名": "正常存续负样本",
+                "风险分": 22.0,
+                "排名": 200,
+                "是否进周报名单": False,
+                "构成明细": "综合20；窗口[可触达]；信号日2026-10-01；破产申请0",
+            },
+        ]
+        events = [
+            {"企业名": "更名后的提前公司", "统一社会信用代码": "91510100AAA", "破产事件日期": "2026-12-20", "事件类型": "预重整"},
+            {"企业名": "事后匹配公司", "破产事件日期": "2026-12-15", "事件类型": "破产审查"},
+            {"企业名": "泄漏样本公司", "破产事件日期": "2026-12-25", "事件类型": "破产清算"},
+            {"企业名": "全程未进池公司", "破产事件日期": "2026-12-10", "事件类型": "破产重整"},
+        ]
+
+        report = backtest.run_backtest(snapshots, events, risk_threshold=60.0, top_k=20)
+        by_name = {e["name"]: e for e in report["events"]}
+        self.assertEqual(by_name["更名后的提前公司"]["outcome"], "true_early_warning")
+        self.assertEqual(by_name["更名后的提前公司"]["lead_days"], 49)
+        self.assertEqual(by_name["更名后的提前公司"]["trajectory"]["T-30d"], 68.0)
+        self.assertEqual(by_name["事后匹配公司"]["outcome"], "post_hoc_match")
+        self.assertEqual(by_name["泄漏样本公司"]["outcome"], "leakage_suspect")
+        self.assertEqual(by_name["全程未进池公司"]["outcome"], "missed")
+        self.assertEqual(report["counts"]["true_early_warning"], 1)
+        self.assertEqual(report["counts"]["post_hoc_match"], 1)
+        self.assertEqual(report["counts"]["leakage_suspect"], 1)
+        self.assertEqual(report["counts"]["missed"], 1)
+        self.assertEqual(report["cohort"]["negatives"], 1)
+        self.assertEqual(report["metrics"]["early_recall"], 0.25)
+        self.assertEqual(report["metrics"]["median_lead_days"], 49.0)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
