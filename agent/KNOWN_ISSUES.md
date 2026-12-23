@@ -8,7 +8,7 @@
 
 | ID | 严重度 | 类别 | 问题描述 | 影响范围 | 状态 | 处理方案 |
 |---|---|---|---|---|---|---|
-| **ISS-001** | **P0 严重** | 安全/公开仓库 | 仓库转为 Public 后，仍有 **22 个既有跟踪文件**残留真实飞书 Base/Table ID、`open_id`、租户域名、内网 GitLab 域名或本机用户名（如根目录 `README.md`、`HANDOFF-2026-12-22.md`、`NEXT-STEPS.md`、`ACCEPTANCE-2026-11-26.md`、`REPRODUCE.md`、`query/references/legacy-cc/*`、`weekly/tests/*_output.json`、`weekly/fixtures/reference_weekly.json`、`ops/*` 等） | 信息暴露风险（不含 AppSecret/PAT，但暴露租户与资源标识） | `open` | 严禁复制进 `agent/`；建议用户确认后批量脱敏旧文档/测试输出，必要时清理历史或调整仓库可见性 |
+| **ISS-001** | **P0 严重** | 安全/公开仓库 | 仓库转为 Public 后，仍有 **21 个既有跟踪文件**残留真实飞书 Base/Table ID、`open_id`、租户域名、内网 GitLab 域名或本机用户名（根 `README.md` 已脱敏；其余含 `HANDOFF-2026-12-22.md`、`NEXT-STEPS.md`、`ACCEPTANCE-2026-11-26.md`、`REPRODUCE.md`、`query/references/legacy-cc/*`、`weekly/tests/*_output.json`、`weekly/fixtures/reference_weekly.json`、`ops/*` 等） | 信息暴露风险（不含 AppSecret/PAT，但暴露租户与资源标识） | `open` | 严禁复制进 `agent/`；建议用户确认后批量脱敏旧文档/测试输出，必要时清理历史或调整仓库可见性 |
 | **ISS-002** | **P1 高** | 业务/回测 | 04 表线上真实快照仅积累少量期数，且尚无独立的「已破产/预重整正样本事件真值清单」（含准确事件日期与类型），导致 `weekly/snapshot/backtest.py` 目前仅完成离线仿真验证 | 无法得出有统计显著性的真实 Recall/Lead Time 结论 | `open` | 持续按周自动写入 04 表（积累 4–8 期），并建立川渝已破产/预重整事件真值 JSON/表输入 `backtest.py` |
 | **ISS-003** | **P1 高** | 业务/数据源 | 表 01 386 家已查满（`fresh_candidates=0`），系统进入纯存量回查；且缺少主动增量源（新月度票交所自动导入、破产网、法拍/流拍） | 长期运行边际信息增量下降 | `open` | 需业务确认增量源接入优先级与查数节奏（日更 vs 3 天一更） |
 | **ISS-004** | **P1 高** | 业务/资产失真 | 企查查免费页估值混入城投/国企公益资产与关联方资产；虽已对 `9999+亿` 封顶值做 10 亿保守压缩，但尚无「城投/国企/民企」主体性质标签自动识别与降权 | 部分公益性/央国企平台仍可能获得较高机会分 | `open` | 在数据层引入主体性质/实控人类型标签，或结合 `realestate_facts.json` 对纯公益平台降权 |

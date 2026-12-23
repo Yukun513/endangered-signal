@@ -107,6 +107,74 @@
 
 ### 十二、下一步建议
 
-1. 优先请用户确认 `ISS-001`（公开仓库既有 22 文件脱敏）及 4 项业务待决口径（查数节奏、欠税+票交所双源零司法放行、欠薪/抵押字段接入、真实破产正样本清单）。
+1. 优先请用户确认 `ISS-001`（公开仓库既有旧文件脱敏）及 4 项业务待决口径（查数节奏、欠税+票交所双源零司法放行、欠薪/抵押字段接入、真实破产正样本清单）。
 2. 在生产机拉取最新 `main` 跑在线 dry-run 与 `archive-plan` 验收。
 3. 进入第二阶段架构收敛（统一 `common/lark.py`、继续拆分 `weekly_local.py`）。
+
+---
+
+## Session ID: 20261223-Antigravity-002
+
+- Agent：Antigravity
+- 开始时间：2026-12-23T02:00:00Z
+- 结束时间：2026-12-23T02:02:00Z
+- 工作分支：`main`
+- 对应任务：同步更新根目录 `README.md` 与 `weekly/snapshot/README.md`，使其与最新架构、04 表回测能力、238 项测试基线及 `agent/` 多 Agent 共享记忆中枢完全一致，并移除根 `README.md` 残留的真实 Base/Table ID
+- 工作状态：已完成并推送至 `origin/main`
+
+### 一、本次任务目标
+
+同步更新项目入口文档 `README.md` 与 `weekly/snapshot/README.md`，消除过时描述与硬编码标识。
+
+### 二、实际执行内容
+
+1. 重写根 `README.md`：移除硬编码真实 Base Token 与 Table ID，改引 `runtime.example.json` / `state/runtime.json`；补充 `agent/` 共享记忆中枢、`common/`、`query/orchestrate.py`、`weekly/snapshot/`（含 `backtest.py`）与 `ops/` 说明；更新离线测试命令与 238 项测试基线；说明 `.gitignore` 放行 `agent/logs/`。
+2. 更新 `weekly/snapshot/README.md`：更正“线上周报仍用旧公式”的过时表述，补充单调正交风险分、9999+ 封顶压制、Point-in-Time 明细冻结、`watch_keys` 观察区透传、`统一社会信用代码` 与 `backtest.py` 说明。
+3. 更新 `agent/KNOWN_ISSUES.md`（`ISS-001` 剩余 21 个旧文件）与 `agent/handoff/HANDOFF.md`。
+
+### 三、修改文件
+
+| 文件 | 修改内容 | 修改原因 |
+|---|---|---|
+| `README.md` | 同步最新目录、架构、238 项测试、`agent/` 入口并去除硬编码 Base/Table ID | 保证项目总览与当前代码一致且无敏感标识残留 |
+| `weekly/snapshot/README.md` | 同步双分制切换、Point-in-Time 冻结、观察区标记与 `backtest.py` 说明 | 消除过时文档漂移 |
+| `agent/KNOWN_ISSUES.md`, `agent/handoff/HANDOFF.md`, `agent/logs/SESSION_LOG.md` | 同步 `ISS-001` 计数、最新交接与追加本轮日志 | 遵守 `agent/README.md` 永久日志规范 |
+
+### 四、业务逻辑变化
+
+无（纯文档同步与根 `README.md` 脱敏）。
+
+### 五、技术架构变化
+
+无。
+
+### 六、测试与验证
+
+- 验证根 `README.md` 与 `weekly/snapshot/README.md` 零真实敏感标识残留；验证 `README.md` 所列测试命令基线与实测一致（238 项全绿）。
+
+### 七、发现的问题
+
+无新增问题。
+
+### 八、已解决的问题
+
+- 清理了根 `README.md` 中硬编码的真实 Base/Table ID（`ISS-001` 剩余 21 个旧文件待用户确认处置）。
+
+### 九、尚未完成的事项
+
+同 `20261223-Antigravity-001`（其余 21 个旧文件脱敏、生产机在线只读验收、真实破产正样本清单与二期架构收敛）。
+
+### 十、重要决策
+
+无新增架构/业务决策。
+
+### 十一、Git 状态
+
+- Commit ID：基于 `8899da3` 追加本轮文档同步提交（提交并推送至 `origin/main`）
+- 是否提交：是
+- 是否推送：是
+- 未提交修改：无
+
+### 十二、下一步建议
+
+同 `agent/handoff/HANDOFF.md`。

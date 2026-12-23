@@ -4,16 +4,17 @@
 
 - **上一位 Agent**：Antigravity
 - **交接日期**：2026-12-23
-- **对应 Session ID**：`20261223-Antigravity-001`
+- **对应 Session ID**：`20261223-Antigravity-002`（承接 `20261223-Antigravity-001`）
 - **工作分支**：`main`
-- **前序代码修复 Commit**：`70e8546`（业务与架构修复，已推送 `main`）、`1a012bb`（04 表回测增强与 `agent/` 主文档，已推送 `main`）
-- **本轮补充 Commit**：见 `git log -n 1`（`.gitignore` 放行 `agent/logs/` 并入库永久日志体系）
+- **前序 Commit**：`70e8546`（业务与架构修复）、`1a012bb`（04 表回测增强与 `agent/` 主文档）、`8899da3`（`.gitignore` 放行 `agent/logs/` 与永久日志入库）
+- **本轮 Commit**：见 `git log -n 1`（同步更新根 `README.md` 与 `weekly/snapshot/README.md` 并完成根 `README.md` 脱敏）
 
 ---
 
 ## 一、本轮完成了什么
 
-1. **完整业务与代码架构审查及高危缺陷修复**（已在 `70e8546` 及本轮落地）：
+0. **文档同步与根 README 脱敏（Session `20261223-Antigravity-002`）**：同步更新根目录 `README.md` 与 `weekly/snapshot/README.md`，补齐 `agent/`、`common/`、`query/orchestrate.py`、`weekly/snapshot/backtest.py` 与 238 项测试基线，并移除根 `README.md` 中残留的真实 Base/Table ID（`ISS-001` 剩余 21 个旧文件）。
+1. **完整业务与代码架构审查及高危缺陷修复**（已在 `70e8546`、`1a012bb`、`8899da3` 落地）：
    - 修复双分制 `risk_score` 三态单调性倒挂（`查过全0 < 未查 < 任意有司法`），剥离 `财产线索数` 恢复风险/机会正交性，统一司法权重为 `失3.0/终2.5/执1.5/限0.5`，`parse_judicial` 兼容 `[xX×]`，修复 `classify_source` 漏判票交所与 `days_since` 跨年丢年份，补齐 `opp_score` 对 `9999+亿` 免费页封顶值压至 10 亿的保护。
    - 修复 `weekly_local.py` 中 `bankruptcy_count` 误取历史最早记录（改取最新）、`in_target_region` 分公司正则误截「股份」、双分制 `group_strong` 仍受旧 60 天半衰期拖累、以及 `_select_lineup` 裁集团行破坏 3 新面孔配额的缺陷；同步附录 A 公式文案。
    - 修复查数层 `ARCHIVE_TABLE_ID` 坏占位符导致 03 归档线上失效、`executor.py` 漏导入 `LarkProcessError`、`normalize_command` 写 `查核日期` 缺少完整年份、`build_summary` 风险 Top 权重倒置、`orchestrate.py` 归档闸门误判、以及 `cli.py`/`ops/*.py` Windows 绝对路径硬编码。
