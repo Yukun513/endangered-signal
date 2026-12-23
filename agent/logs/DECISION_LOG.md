@@ -52,3 +52,47 @@
 - **背景**：项目需在 Antigravity、Claude Code、DeepSeek Harness（DSH）、WorkBuddy 等多 Agent 间长期接力，但不同 Agent 缺乏共享记忆且容易在会话切换时遗漏规则、覆盖交接或重复踩坑。
 - **方案**：在仓库根目录建立独立于任何工具链的 `agent/` 目录（唯一入口 `agent/README.md` + 业务/架构/数据/状态/问题/测试/决策文档 + `handoff/` + 严格追加 `logs/`），明确公开仓库零敏感信息原则与每轮强制检查清单。
 - **潜在影响**：后续所有 Agent 必须遵循 `agent/README.md` 接手与收尾更新规范，形成可持续复用的长期工程记忆资产。
+
+---
+
+## DEC-012 · 司法三态完整性判据统一为「四项计数齐全」
+
+- **日期**：2026-12-23
+- **决策 Agent**：WorkBuddy（Session `20261223-WorkBuddy-001`）
+- **背景**：`DEC-003` 已定「三态不可合并」，但实现层只把「整列为空」当作未查。`parse_judicial` 命中任意一项即返回字典，调用方按缺失补 0，于是「执x0；终缺失；失缺失；限缺失」与四项全 0 得到完全相同的风险分（实测均 37.71）并通过零司法门槛。这是对 `DEC-003` 的实现级违反，而非新口径。
+- **方案**：新增 `judicial_coverage` / `judicial_item_count` 作为唯一完整性判据。规则：四项齐全且加权为 0 → 查过为零（0.12 档）；缺项且已知计数为 0 → 未查（0.18 档）；缺项但已知计数 >0 → 按有司法记录取已知下界，不因缺项降级。`weekly/snapshot/scoring.py` 与 `weekly/weekly_local.py` 共用同一语义。
+- **潜在影响**：部分填写司法的历史记录风险分上升（实测 37.71 → 44.35），会重新进入主榜排序。这是修复目的而非副作用：这些企业此前被错误地当作已核实的干净企业。集团行判据同步收紧为「全体成员四项齐全」。
+- **依据**：`BUSINESS_LOGIC.md` 三态约束、`DATA_DICTIONARY.md` 司法标签口径。
+
+---
+
+## DEC-013 · 归档「已在 03」必须同时删 01，`archived` 不等于闭环
+
+- **日期**：2026-12-23
+- **决策 Agent**：WorkBuddy（Session `20261223-WorkBuddy-001`）
+- **背景**：归档链路的目标是「01 出池、03 留档」。旧实现把「03 已有同名记录」等同于「本批归档已完成」，只跳过创建、不删 01，闸门还判 done。结果是主表逐周膨胀且日志显示成功。
+- **方案**：`archive_plan` 对 `already_in_archive` 同时产出 `deletes`（标 `reused_archive=True`）；`archive_gate` 的 done 判据必须包含 01 待删项为空的检查；`_archive_gate_for` 不再把裸 `archived` 状态判为 done，只有存在 `archive_delete_response.json` 或计划中确无待删项才闭环。
+- **潜在影响**：`archive-write` 在无新建记录时也会推进状态到 `archived`，`archive-purge` 相应容忍缺失的回读文件。归档流程的「完成」含义从严：03 建好但 01 未删会持续报 pending 并阻止 notify。
+- **依据**：`PROJECT_MEMORY.md` 表 04 只增不改与表 01 出池纪律；`ARCHITECTURE.md` 归档三步链。
+
+---
+
+## DEC-014 · 回测实体对齐统一使用多键集合并以映射去重分母
+
+- **日期**：2026-12-23
+- **决策 Agent**：WorkBuddy（Session `20261223-WorkBuddy-001`）
+- **背景**：`DEC-009` 定义「实体对齐优先 USCC，缺失退化名称」，但 `run_backtest` 只用单一键。事件带 USCC、旧快照缺 USCC 时，同一企业被判为提前预警的同时又计入负样本误报，精确率被系统性低估（实测 1.0 → 0.5）。
+- **方案**：新增 `entity_keys()` 返回 USCC 与标准化名称的键集合；正样本键集与负样本键集均用该集合；以「名称→USCC」映射把跨期同一实体在 `universe_entities` 中合并为一家。`evaluate_event` 的匹配逻辑不变。
+- **潜在影响**：历史回测结果会变化，方向是精确率上升、负样本数下降。此前基于该引擎得出的精确率结论需重跑后才可引用。
+- **依据**：`backtest.py` 防泄漏铁律第 4 条；`BUSINESS_LOGIC.md` 回测章节。
+
+---
+
+## DEC-015 · 快照数据源优先本期冻结输入，离线测试必须可注入 IO 通道
+
+- **日期**：2026-12-23
+- **决策 Agent**：WorkBuddy（Session `20261223-WorkBuddy-001`）
+- **背景**：两点并列。① 周报发出后的 04 快照重读实时 01 表，若期间表内变动则快照与已发周报不一致，回测的 Point-in-Time 前提被破坏。② `_snapshot_after_send` 硬编码 import 真实 writer，测试无法隔离，在配置完整的机器上跑测试会触达真实表。
+- **方案**：`_snapshot_after_send` 增加 `records` 参数，优先使用本期 `records_*.json` 冻结输入，缺失时才回退实时表；同时增加 `writer_module` 参数，`execute_weekly` 透传 `snapshot_writer`。写入后统一执行 `verify_sample` 回读并把失败计入 `ok=False`。测试侧以模块级 guard 兜底，任何用例都无法绕过。
+- **潜在影响**：快照与周报严格对应；自动路径新增回读开销（默认抽样 3 条）。离线测试不再证明「真实 04 写入可用」，该结论只能由在线只读/写入验收提供。
+- **依据**：`PROJECT_MEMORY.md` 表 04 只增不改；`TEST_STATUS.md` 「离线测试无需联网」的既有声明此前不成立。

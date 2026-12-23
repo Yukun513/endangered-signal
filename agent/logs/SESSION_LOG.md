@@ -178,3 +178,123 @@
 ### 十二、下一步建议
 
 同 `agent/handoff/HANDOFF.md`。
+
+---
+
+## Session ID: 20261223-WorkBuddy-001
+
+- Agent：WorkBuddy（DeepSeek-V4.1-Flash）
+- 开始时间：2026-12-23T02:10:00Z
+- 结束时间：2026-12-23T02:29:00Z
+- 工作分支：`main`
+- 对应任务：对 `main@8d268d8` 执行第二轮独立代码审查，复现并修复 6 组高危缺陷（编排器、归档闭环、司法三态、回测对齐、快照 Point-in-Time、测试隔离），补齐 CI 覆盖与敏感扫描器可靠性
+- 工作状态：已完成修复、全量离线测试与文档同步，准备提交推送
+
+### 一、本次任务目标
+
+上一轮（`20261223-Antigravity-001/002`）以「功能建设 + 文档同步」为主，声明 238 项测试全绿。本轮以**独立复现**为前提做对抗性审查：不以测试通过作为正确性证据，对评分、归档、编排、回测四条主链路逐条构造最小输入验证真实行为，并对无法复现的疑似问题明确排除。
+
+### 二、实际执行内容
+
+1. **建立审查基线**：`git clone` 后在本地核对 `main@8d268d8`、工作区干净，通读 `BUSINESS_LOGIC.md`、`ARCHITECTURE.md`、`DATA_DICTIONARY.md`、`KNOWN_ISSUES.md`、`TEST_STATUS.md`、`DECISIONS.md` 与 `query/`、`weekly/`、`ops/` 全部核心实现。
+2. **最小样例复现（修复前真实输出）**：
+   - `orchestrate.extract_json` 对含 `selection` 的 select 输出返回内层子对象（仅 `{"fresh_candidates":1,"records":[]}`），`run_id` 丢失。
+   - `archive_plan` 在「企业名已在 03」时 `creates=[] deletes=[] skipped=[已归档]`，`archive_gate` 返回 `done`。
+   - 司法标签 `执x0；终x缺失；失x缺失；限x缺失` 与四项全 0 **风险分完全相同（均 37.71）**，且均通过 `is_known_zero_judicial`。
+   - 事件有 USCC、快照只有企业名时，回测 `negatives=2`、`negative_false_alarms=1`、`early_precision=0.5`（应为 1 正 1 负、1.0）。
+3. **逐项修复**（详见「修改文件」表），并为每一项补回归测试。
+4. **验证测试隔离**：确认周报测试不再产生任何发往真实 04 表的 `record-batch-create` 痕迹（修复前会调用本机 `lark-cli`）。
+5. **同步记忆文档**：本日志、`CURRENT_STATUS.md`、`KNOWN_ISSUES.md`、`TEST_STATUS.md`、`handoff/HANDOFF.md`、`logs/DECISION_LOG.md`、`logs/ISSUE_LOG.md`、`DECISIONS.md`。
+
+### 三、修改文件
+
+| 文件 | 修改内容 | 修改原因 |
+|---|---|---|
+| `query/orchestrate.py` | `extract_json` 改为「排除被包含的嵌套子对象后取最后一个」；`cmd_start` 识别 `already_ran_today`/`skipped` 与 `no_work` | 修复 select 成功却报「解析 run_id 失败」；避免同日重复开批突破每日 ≤20 家上限 |
+| `query/spool/core.py` | `archive_plan` 对 `already_in_archive` 同时产出 `deletes`（标 `reused_archive`）；`archive_gate` 纳入 `deletes` 判据 | 修复已完成归档的企业永远不从 01 主表删除、闸门却判 done 的闭环断裂 |
+| `query/spool/executor.py` | `archive_write_command` 在 `creates` 为空但 `deletes` 非空时推进到 `archived`；`archive_purge_command` 容忍缺失的回读文件并放行 `reused_archive`；`_archive_gate_for` 不再把裸 `archived` 判为 done | 打通「全部已在 03」路径；修复 03 建好但 01 未删时提前放行通知 |
+| `weekly/snapshot/scoring.py` | 新增 `JUDICIAL_KEYS`、`judicial_coverage`；`risk_score` 要求四项齐全才认定「查过为零」，缺项且已知计数为 0 归入未查 | 修复部分司法缺失被按全零计算，违反项目「三态不可合并」硬约束 |
+| `weekly/weekly_local.py` | 新增 `JUDICIAL_COUNT_KEYS`、`judicial_item_count`；`is_known_zero_judicial` 与集团 `_judicial_known` 改为要求四项齐全；`_snapshot_after_send` 支持传入本期冻结输入与 `writer_module` 注入，并补 `verify_sample` 回读校验；新增 `_frozen_report_input`；`execute_weekly` 增加 `snapshot_writer` 参数 | 修复零司法门槛误放行；修复快照重读实时表导致与已发周报不一致；修复自动快照只建不验；提供测试隔离注入点 |
+| `weekly/snapshot/backtest.py` | 新增 `entity_keys`（USCC + 名称双键）；`run_backtest` 正负样本统一多键对齐，并以名称→USCC 映射去重分母 | 修复同一企业在正负样本中被重复统计，精确率被系统性低估 |
+| `weekly/snapshot/run.py` | `latest_lineup`/`latest_watch` 支持 `as_of` 限制，合并为 `_latest_ledger_field`；CLI 传入基准日 | 修复 `--as-of` 回补历史时读取最新账本造成的未来标签泄漏 |
+| `ops/consistency_check.py` | `token_leaks` 改为从 `CONSISTENCY_TOKEN_PATTERNS` 读取模式、排除自身；未配置时明确输出「未扫描」 | 修复扫描器自匹配噪声与「空结果当干净」的假阴性 |
+| `.gitlab-ci.yml` | query/weekly 两个作业改为 `-p 'test_*.py'`；移除 JS 作业的 `allow_failure: true` | 修复 `test_orchestrate.py` 与 `test_snapshot.py` 从未进 CI 的覆盖缺口 |
+| `query/tests/test_offline.py` | 新增 2 项归档闭环回归 | 锁死「已在 03 仍须删 01」与闸门 pending 语义 |
+| `query/tests/test_orchestrate.py` | 新增 5 项：嵌套 JSON 解析、平级取末、`already_ran_today` 不报错且不写 state、正常写 run_id、缺 run_id 仍失败 | 锁死编排器入口行为 |
+| `weekly/tests/test_snapshot.py` | 模块头补 `backtest` 导入；新增 5 项：部分司法三态（两层）、USCC/名称错配不再计负样本、跨期实体去重、账本 `as_of` 限制 ×2 | 锁死三态、回测对齐与 Point-in-Time |
+| `weekly/tests/test_weekly_local.py` | 新增 `OfflineSnapshotWriter` 与模块级 `_install_offline_guard()`；`test_failure_never_raises` 改用注入型故障 writer；接线断言随签名调整 | 使离线测试在任何机器上都不会触达真实 04 表 |
+
+### 四、业务逻辑变化
+
+1. **司法三态严格化**：零司法门槛与风险分同时要求「执行/终本/失信/限高」四项计数齐全。缺项且已知计数为 0 → 按「未查」处理（风险分档位由 0.12 提升至 0.18）；缺项但已知计数 >0 → 仍按有司法记录取已知下界，不因缺项降级。
+2. **归档闭环补齐**：同名企业已在 03 时不再重建，但 01 记录必须删除；`archived` 状态不再等同于闭环，只有产生删除响应或计划中无待删项才判 done。
+3. **回测样本对齐**：正样本与负样本统一使用 USCC 与标准化企业名双键；同一实体跨期（一期有 USCC、一期无）在分母中只计一次。精确率不再因键错配被低估。
+4. **快照一致性**：周报发送后的 04 快照优先使用本期已冻结的 `records_*.json`，仅在缺失时回退实时表；写入后执行抽样回读校验。
+
+### 五、技术架构变化
+
+1. `_snapshot_after_send` 新增 `records` 与 `writer_module` 两个可注入参数，把「数据来源」与「IO 通道」从硬编码改为依赖注入；`execute_weekly` 透传 `snapshot_writer`。
+2. `weekly/snapshot/run.py` 的账本读取由两套重复实现收敛为 `_latest_ledger_field`，并统一支持时间上限。
+3. `orchestrate.extract_json` 由「覆盖式取末」改为「区间包含判定」，语义从「最后一个可解析对象」修正为「最外层且最靠后的对象」。
+
+### 六、测试与验证
+
+- `python -X utf8 -m compileall -q common ops query weekly`：通过（0 语法错误）。
+- `python -X utf8 -m unittest discover -s query/tests -p 'test_*.py'`：**61/61 通过**（修复前 54 项；新增 7 项）。
+- `node --test query/tests/test_qcc_scripts.js`：**18/18 通过**。
+- `python -X utf8 -m unittest discover -s weekly/tests -p 'test_*.py'`：**175 项，174 通过 / 1 跳过 / 0 失败**（修复前 166 项；新增 9 项）。
+- 合计 **254 项自动化测试，253 通过，1 跳过，0 失败**（修复前基线 238 项）。
+- 周报离线 dry-run（`synthetic_pool.json`，`--as-of 2026-11-26T16:00:00+08:00`）：退出码 0，正常出稿。
+- `ops/reconcile.py --status`（无 schedule 配置）：退出码 0，输出「对账: 无异常」。
+- `ops/consistency_check.py`：退出码 0，正确输出「未设置 CONSISTENCY_TOKEN_PATTERNS，本次未执行敏感标识扫描（不等于已清零）」。
+- **测试隔离实测**：周报测试转发到真实快照通道的 `record-batch-create` 痕迹计数为 **0**（修复前存在真实 `lark-cli` 调用）。
+- **未验证项**（与上一轮相同，本轮未推进）：真实飞书 Base 01/03/04 在线读写、Chrome MCP 实时企查查抓取、Windows 生产机 `schedule.json` 对账、真实川渝破产事件集实盘回测。
+
+### 七、发现的问题
+
+新增并已修复（详见 `agent/logs/ISSUE_LOG.md` `ISS-113` ~ `ISS-118`）：
+
+1. `ISS-113` 编排器 `extract_json` 取最内层对象，select 成功后报解析失败。
+2. `ISS-114` 企业已在 03 时 01 不生成删除计划，且闸门误判 done。
+3. `ISS-115` 部分司法缺失被按全零计算，违反三态硬约束。
+4. `ISS-116` 回测正负样本键错配，精确率被系统性低估。
+5. `ISS-117` 快照存在未来标签泄漏与「快照≠周报」不一致，自动路径缺回读校验。
+6. `ISS-118` 周报离线测试实测会调用真实 `lark-cli`；CI 漏跑两个测试文件；敏感扫描器自匹配。
+
+**经复现后排除的疑似问题**：曾有假设认为「母公司名含川渝、分公司在外省」会被地域闸门误放行。实测 `重庆某建设集团有限公司北京分公司`、`四川某投资有限公司上海分公司`、`福建某建设有限公司武隆分公司` 三种输入均被正确判定，故不列为缺陷。
+
+### 八、已解决的问题
+
+- 关闭 `ISS-113` ~ `ISS-118` 共 6 项高危缺陷。
+- 修复 `ISS-009` 相关路径中的一处具体表现：快照通道现已可注入，测试不再依赖真实 CLI。
+
+### 九、尚未完成的事项
+
+1. `ISS-001`（公开仓库旧文件敏感标识残留，上一轮记录剩余 21 个）**本轮未处理**，仍需用户确认处置方式。
+2. 生产机在线只读验收（周报 `--dry-run online`、`snapshot/run.py --dry-run`、`archive-plan`）。
+3. 真实川渝破产事件真值清单与 04 表实盘回测。
+4. 二期架构收敛：统一 `common/lark.py` 网关、继续拆分 `weekly_local.py`（现约 3,890 行）。
+5. `--allow-second-batch` 仍可绕过「每日 ≤20 家」；本轮仅让编排器正确识别跳过信号，未移除该开关，待业务确认。
+
+### 十、重要决策
+
+- 追加 `DEC-012`：司法三态完整性判据统一为「四项计数齐全」，两层共用同一语义。
+- 追加 `DEC-013`：归档「已在 03」必须同时删 01，`archived` 不等于闭环。
+- 追加 `DEC-014`：回测实体对齐统一使用多键集合（USCC + 名称），并以映射去重分母。
+- 追加 `DEC-015`：快照数据源优先本期冻结输入，且离线测试必须可注入 IO 通道。
+
+### 十一、Git 状态
+
+- 基线 Commit：`8d268d8`（`main`，与 `origin/main` 一致）
+- 本轮代码提交：`90ab105`（提交信息 `fix: 修复编排器/归档闭环/司法三态/回测对齐/快照 PIT 五组高危缺陷并隔离测试 IO`，13 个文件，+681/−93）
+- 本轮文档提交：见 `git log -n 1`（记忆文档同步，提交信息 `docs: 同步第二轮审查的记忆文档（SESSION_LOG/ISSUE_LOG/DECISION_LOG/CURRENT_STATUS/KNOWN_ISSUES/TEST_STATUS/ARCHITECTURE/BUSINESS_LOGIC/HANDOFF）`）
+- 是否提交：是
+- 是否推送：是（推送至 `origin/main`）
+- 未提交修改：无
+
+### 十二、下一步建议
+
+1. `ISS-001` 仍需用户明确处置方式（脱敏 / 转私有 / 旋转凭据），为当前唯一 P0。
+2. 在生产机执行三项只读预检，重点验证 03 归档表 ID 与 04 观察区字段在线可用。
+3. 建立真实破产事件真值清单，用 `backtest.py` 跑首轮实盘回测，验证本轮精确率修复的实际影响幅度。
+4. 请业务确认 `--allow-second-batch` 是否保留；若保留，建议加显式二次确认与告警。

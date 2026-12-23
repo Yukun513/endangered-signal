@@ -31,7 +31,7 @@ endangered-signal/
 │   │   ├── cli.py                # 子命令参数面与退出码映射
 │   │   └── runtime.py            # 委托 common.runtime 的薄兼容层
 │   ├── references/               # runbook / field-mapping / schedule_prompt / legacy-cc
-│   └── tests/                    # 54 项 Python 单测 + 18 项 Node.js 脚本测试
+│   └── tests/                    # 61 项 Python 单测 + 18 项 Node.js 脚本测试
 ├── weekly/                       # 周报层（只读 01 → 双分制排序 → 云文档 → 私聊 → 04 快照）
 │   ├── weekly_local.py           # 周报主 runner（解析/排序/轮换/XML 渲染/账本状态机）
 │   ├── runtime.py                # 委托 common.runtime 的薄兼容层
@@ -46,7 +46,7 @@ endangered-signal/
 │   │   ├── run.py                # 04 表快照独立 CLI
 │   │   └── backtest.py           # 04 表防未来信息泄漏历史回测引擎
 │   ├── fixtures/                 # 合成用例与 380 条脱敏结构快照样本
-│   └── tests/                    # 166 项周报/快照/回测离线单测
+│   └── tests/                    # 175 项周报/快照/回测离线单测
 ├── ops/                          # 运维与风控工具
 │   ├── reconcile.py              # 会话外对账（查投递无产出/会话中途死亡）
 │   ├── consistency_check.py      # RRULE 与文档节奏漂移检查 + 凭据卫生检查
@@ -66,6 +66,7 @@ endangered-signal/
         ┌───────────────────────────────────────────────┘
         ▼
 [query/orchestrate.py start / select] ── 全分页读实时表01 → 选 ≤20 家 (新记录优先→最久回查，跳过待复核)
+        │                              └─ 识别 already_ran_today / skipped / no_work → 退出 0 且不写 state（防同日重复跑破 ≤20 限额）
         │
         ▼
 [Chrome DevTools MCP + qcc_batch3_v2.js + qcc_banner.js] ── 限频采集 (两请求模式: search + firm 导航)
@@ -80,6 +81,7 @@ endangered-signal/
   ├── write-rest (≤19 条串行) → 逐条回读校验 (_write_and_verify_one)
   ├── verify (全量逐 rid 回读 → 生成 seal.json)
   ├── 若有注销/吊销 → archive-plan → archive-write (写表03+回读) → archive-purge (删表01)
+  │     └─ 已在 03 的企业仍产出 delete（reused_archive=True）；01 未删净则 archive_gate 保持 pending
   └── notify (仅私聊固定用户；任何阶段失败立即 alert 并停止)
 
         ════════════════════ 周四 16:00 定时任务 ════════════════════
@@ -96,6 +98,8 @@ endangered-signal/
   ├── im +messages-send (bot 私聊，带幂等键)
   ├── 若非 adhoc 预览 → 更新 last_sent.json 与三份周历史
   └── _snapshot_after_send() → 调用 snapshot/core+writer 将全池冻结写入 表 04（含上榜与观察区标记）
+        ├─ 输入源：优先本期已冻结的 records_*.json（_frozen_report_input），不重读实时表01
+        └─ 写入后执行 verify_sample() 抽样回读，失败计入 ok=False
 ```
 
 ---
@@ -105,9 +109,9 @@ endangered-signal/
 - **统一配置**：`common.runtime.runtime_config()` / `placeholder_for(key)` / `is_placeholder(value)`（支持 `SIGNAL_RUNTIME_CONFIG` 环境变量）。
 - **查数核心**：`query/spool/core.py`：`select_batch`, `normalize_entry`, `make_payload`, `prewrite_conflicts`, `archive_plan`, `archive_gate`。
 - **查数执行**：`query/spool/executor.py`：`_write_and_verify_one`, `select_command`, `normalize_command`, `dry_run_command`, `write_one_command`, `write_rest_command`, `verify_command`, `archive_*_command`, `notify_command`, `alert_command`。
-- **双分制打分**：`weekly/snapshot/scoring.py`：`risk_score`, `opp_score`, `total_score`, `classify_source`, `parse_judicial`, `tax_notices`, `is_cross_hit`, `halflife_for`。
-- **04 表快照与回测**：`weekly/snapshot/core.py`：`score_one`, `rank_all`, `build_detail_records`, `parse_detail_snapshot`, `validate_records`；`weekly/snapshot/backtest.py`：`validate_point_in_time`, `evaluate_event`, `run_backtest`。
-- **周报主流程**：`weekly/weekly_local.py`：`_select_lineup`, `build_report`, `render_xml`, `dry_run_report`, `execute_weekly`。
+- **双分制打分**：`weekly/snapshot/scoring.py`：`risk_score`, `opp_score`, `total_score`, `classify_source`, `parse_judicial`, `judicial_coverage`, `tax_notices`, `is_cross_hit`, `halflife_for`, `JUDICIAL_KEYS`。
+- **04 表快照与回测**：`weekly/snapshot/core.py`：`score_one`, `rank_all`, `build_detail_records`, `parse_detail_snapshot`, `validate_records`；`weekly/snapshot/backtest.py`：`validate_point_in_time`, `entity_keys`, `evaluate_event`, `run_backtest`；`weekly/snapshot/run.py`：`_latest_ledger_field(field, as_of=...)`。
+- **周报主流程**：`weekly/weekly_local.py`：`_select_lineup`, `build_report`, `render_xml`, `dry_run_report`, `execute_weekly`, `_frozen_report_input`, `_snapshot_after_send`, `judicial_item_count`, `is_known_zero_judicial`。
 
 ---
 
@@ -119,14 +123,14 @@ endangered-signal/
 # 1. 语法编译全检
 python3 -X utf8 -m compileall -q common ops query weekly
 
-# 2. 查数层 Python 单测（54 项）
-python3 -X utf8 -m unittest discover -s query/tests -v
+# 2. 查数层 Python 单测（61 项，含 test_offline.py 与 test_orchestrate.py）
+python3 -X utf8 -m unittest discover -s query/tests -p 'test_*.py' -v
 
 # 3. 企查查浏览器脚本测试（18 项）
 node --test query/tests/test_qcc_scripts.js
 
-# 4. 周报层 + 04 表快照 + 回测单测（166 项）
-cd weekly && python3 -X utf8 -m unittest discover -s tests -v
+# 4. 周报层 + 04 表快照 + 回测单测（175 项，174 通过 + 1 联网跳过）
+cd weekly && python3 -X utf8 -m unittest discover -s tests -p 'test_*.py' -v
 
 # 5. 周报离线 dry-run（合成样例）
 cd weekly && python3 -X utf8 weekly_local.py --dry-run offline \
@@ -135,6 +139,10 @@ cd weekly && python3 -X utf8 weekly_local.py --dry-run offline \
 # 6. 会话外对账只读检查（无本机 schedule.json 时安全降级）
 python3 -X utf8 ops/reconcile.py --status
 ```
+
+> **测试 IO 隔离机制**：周报与快照的离线测试通过两层防线下发「不发真实请求」保证：① `execute_weekly(..., snapshot_writer=...)` 与 `_snapshot_after_send(..., records=..., writer_module=...)` 提供显式注入点；② `weekly/tests/test_weekly_local.py` 模块级 `_install_offline_guard()` 兜底，把默认 writer 替换为 `OfflineSnapshotWriter`。判定标准是在生产机的真实 `lark-cli` 环境下跑周报测试，`record-batch-create` 痕迹应为 **0**。
+>
+> **敏感标识扫描**：`ops/consistency_check.py` 不再内置匹配串（避免 `git grep` 命中扫描器自身），需通过 `CONSISTENCY_TOKEN_PATTERNS` 环境变量注入；未配置时明确输出「未扫描」而非「已清零」。
 
 > **Windows 沙箱提示**：若在启用了批量删除保护的本地 agent 环境中运行单测，需设置 `CODEBUDDY_SAFE_DELETE_ENABLED=0` 避免 `tearDown` 清理临时目录被拦。
 

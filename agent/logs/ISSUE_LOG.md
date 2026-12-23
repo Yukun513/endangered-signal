@@ -104,3 +104,49 @@
 - **发现时间**：2026-12-23（Antigravity）
 - **修复与验证**：收窄 `ARCHIVE_HINTS`；改相对路径与 `MIANTUAN_SCHEDULE_JSON` 环境变量支持并优雅降级。单测与 `ops/reconcile.py --status` 通过。
 - **当前状态**：`resolved`。
+
+---
+
+## 第二轮独立审查发现并解决的问题（2026-12-23，WorkBuddy Session `20261223-WorkBuddy-001`）
+
+### ISS-113 · `orchestrate.extract_json` 取最内层对象导致 select 成功后报解析失败
+- **发现时间**：2026-12-23（WorkBuddy）
+- **严重度 / 状态**：P1 高 / `resolved`
+- **问题描述**：旧实现遍历每个左花括号并不断覆盖 `best`，遇到 `{"run_id":..., "selection":{...}}` 结构时最终留下最内层子对象。最小样例实测仅返回 `{"fresh_candidates":1,"records":[]}`，`run_id` 丢失。
+- **影响范围**：定时任务在 select 成功的情况下报「解析 run_id 失败」并中断，当天批次无法执行且告警指向错误原因。
+- **修复与验证**：改为「排除被其他候选区间完全包含的嵌套子对象后取最后一个」，保持「多段平级取末」的既有约定；`cmd_start` 同时识别 `already_ran_today`/`skipped`（跳过并退出 0、不写 state）与 `no_work`。新增 5 项 `test_orchestrate.py` 回归，12/12 通过。
+
+### ISS-114 · 企业已在 03 归档表时 01 主表记录永远不删，闸门却判 done
+- **发现时间**：2026-12-23（WorkBuddy）
+- **严重度 / 状态**：P1 高 / `resolved`
+- **问题描述**：`archive_plan` 在 `name in seen_names` 分支只追加 `skipped(already_in_archive)` 并 `continue`，不产出 `deletes`；`archive_gate` 见 `creates=[]` 即判 `done`。最小样例实测 `creates=[] deletes=[] skipped=[已归档]` → `done`，01 记录仍留在主表。
+- **影响范围**：注销/吊销企业在主表长期残留并持续参与打分与排名，主表逐周膨胀；日志显示归档成功，不主动对账无法发现。
+- **修复与验证**：`skipped` 条目同时产出 `deletes`（标 `reused_archive=True`）；`archive_gate` 纳入 `deletes` 判据；`archive_write_command` 在仅有 `deletes` 时推进到 `archived`；`archive_purge_command` 容忍缺失回读文件并放行 `reused_archive`；`_archive_gate_for` 不再把裸 `archived` 判为 done。新增 2 项回归，实测闸门返回 `pending`。
+
+### ISS-115 · 部分司法字段缺失被按全零计算，违反三态硬约束
+- **发现时间**：2026-12-23（WorkBuddy）
+- **严重度 / 状态**：P0 严重 / `resolved`
+- **问题描述**：`parse_judicial` 命中任意一项即返回字典，`risk_score` 与周报层均按缺失补 0。最小样实测 `执x0；终x0；失x0；限x0` 与 `执x0；终缺失；失缺失；限缺失` **风险分同为 37.71**，且两者均通过 `is_known_zero_judicial`。
+- **影响范围**：未查清的企业被当作「干净企业」并因零司法门槛移出主榜；周报排序底层混入推测值，直接违反 `BUSINESS_LOGIC.md` 与 `DATA_DICTIONARY.md` 反复强调的「未查询 / 查询为零 / 查询有记录」三态不可合并。
+- **修复与验证**：新增 `scoring.judicial_coverage` 与 `weekly_local.judicial_item_count`；`risk_score` 要求四项齐全才认定「查过为零」，缺项且已知计数为 0 归入未查（0.18 档）；`is_known_zero_judicial` 与集团 `_judicial_known` 均改为要求四项齐全。实测修复后部分缺失记录风险分升至 44.35 且 `zero_gate=False`。新增 5 项回归通过。
+
+### ISS-116 · 回测正负样本键错配，精确率被系统性低估
+- **发现时间**：2026-12-23（WorkBuddy）
+- **严重度 / 状态**：P1 高 / `resolved`
+- **问题描述**：`evaluate_event` 支持「USCC 或企业名」双路匹配，但 `run_backtest` 的 `pos_keys` 只用单一 `entity_key()`。当事件有 USCC、旧快照只有企业名时，同一企业既被判 `true_early_warning`，又以 `NAME:...` 落入负样本池。最小样例实测 `negatives=2 / negative_false_alarms=1 / early_precision=0.5`（正确应为 1 正 1 负、1.0）。
+- **影响范围**：回测精确率被低估，且偏差幅度随「事件带 USCC、历史快照缺 USCC」的比例扩大，无法用于判断系统真实价值。
+- **修复与验证**：新增 `entity_keys`（USCC + 标准化名称双键），正负样本统一多键对齐；以「名称→USCC」映射把跨期同一实体在分母中合并。实测修复后精确率恢复 1.0，`negatives=1`，跨期样本 `universe_entities=1`。新增 2 项回归通过。
+
+### ISS-117 · 快照存在未来标签泄漏与「快照≠周报」不一致，自动路径缺回读校验
+- **发现时间**：2026-12-23（WorkBuddy）
+- **严重度 / 状态**：P1 高 / `resolved`
+- **问题描述**：三点并列。① `snapshot/run.py` 用 `--as-of` 回补历史快照时，`latest_lineup`/`latest_watch` 仍读取 `issue_date` 最新的一期账本。② `_snapshot_after_send` 在周报发出后重读实时 01 表，而非本期报告已冻结的 `records_*.json`。③ 自动快照路径只调 `create_records`，未执行 `verify_sample()` 回读。
+- **影响范围**：历史快照混入未来标签，回测的提前预警被高估；周报出稿后若表内变动，04 记录与已发周报不对应，回测拿到「没发过的分数」；04 写入质量无法自证。
+- **修复与验证**：账本读取收敛为 `_latest_ledger_field(field, as_of=...)` 并传入基准日上限；`_snapshot_after_send` 新增 `records` 参数优先使用冻结输入（新增 `_frozen_report_input` 从账本登记的 `snapshot_filename` 恢复），写入后执行 `verify_sample` 并把失败计入 `ok=False`。新增 2 项账本时间上限回归通过。
+
+### ISS-118 · 周报「离线」测试实测调用真实 `lark-cli`；CI 漏跑两个测试文件；敏感扫描器自匹配
+- **发现时间**：2026-12-23（WorkBuddy）
+- **严重度 / 状态**：P1 高 / `resolved`
+- **问题描述**：三点并列。① `_snapshot_after_send` 直接 import `snapshot.writer` 并调用，测试注入的 fake `process_runner` 只覆盖周报主链路，部分 `execute_weekly` 用例真的调用了本机 `lark-cli`。② `.gitlab-ci.yml` 仅以 `-p 'test_offline.py'` / `-p 'test_weekly_local.py'` 运行，`test_orchestrate.py` 与 `test_snapshot.py` 从未进 CI，恰好漏掉编排器与回测；JS 作业设 `allow_failure: true`。③ `ops/consistency_check.py` 的匹配串写在源码内，`git grep` 必然命中自身，且空结果被当作「已清零」。
+- **影响范围**：在配置完整的生产机运行同一套测试会读真实 04 表、甚至写入；本轮修复的编排器与回测缺陷在 CI 中长期绿灯；敏感扫描结论不可作为清理完成证据。
+- **修复与验证**：`_snapshot_after_send` 与 `execute_weekly` 增加 `writer_module` / `snapshot_writer` 注入点；测试侧新增 `OfflineSnapshotWriter` 与模块级 `_install_offline_guard()` 兜底。CI 改为 `-p 'test_*.py'` 并移除 JS `allow_failure`。扫描器改为从 `CONSISTENCY_TOKEN_PATTERNS` 读取、排除自身、未配置时明确输出「未扫描」。实测周报测试发往真实快照通道的 `record-batch-create` 痕迹为 **0**。
