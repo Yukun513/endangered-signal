@@ -40,7 +40,6 @@ ARCHIVE_FIELD_TYPES = {
     "查核日期": "text",
     "跟进记录": "text",
     "历史备注": "text",
-    "文书id": "text",
     "窗口状态": "select",
     "出池原因": "select",
     "出池说明": "text",
@@ -1060,7 +1059,7 @@ def build_archive_fields(
     reason: str,
     mmdd: str,
 ) -> dict[str, Any]:
-    """把 01 的一条记录投影成 03 的 12 个字段，不做任何估值/评分搬运。"""
+    """把 01 的一条记录投影成 03 的 11 个字段，不做任何估值/评分搬运。"""
     if reason not in OUT_POOL_STATUSES:
         raise PayloadError(f"refusing to archive with non-out-of-pool reason: {reason!r}")
     followup = cell_text(source_fields.get("跟进记录"))
@@ -1077,7 +1076,6 @@ def build_archive_fields(
         "查核日期": cell_text(source_fields.get("查核日期")) or mmdd,
         "跟进记录": followup or None,
         "历史备注": cell_text(source_fields.get("历史备注")) or None,
-        "文书id": cell_text(source_fields.get("文书id")) or None,
         "窗口状态": "已关闭",
         "出池原因": reason,
         "出池说明": detail,

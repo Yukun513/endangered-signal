@@ -150,7 +150,7 @@ def ok_envelope(data):
 
 
 def archive_fields_envelope():
-    """03·归档表（已出池）的真实 12 字段形状，用户 2026-12-21 手动精简后的定版。"""
+    """03·归档表的真实字段形状。2026-12-21 用户手动精简定版，2026-12-24 移除 `文书id` 后为 11 字段。"""
     return {
         "ok": True,
         "identity": "bot",
@@ -164,7 +164,6 @@ def archive_fields_envelope():
                 {"name": "查核日期", "type": "text", "id": "fldB38GKas"},
                 {"name": "跟进记录", "type": "text", "id": "fldOyjhPKr"},
                 {"name": "历史备注", "type": "text", "id": "fldpGQYooR"},
-                {"name": "文书id", "type": "text", "id": "fldft5tDft"},
                 {
                     "name": "窗口状态",
                     "type": "select",
@@ -855,7 +854,7 @@ class ArchiveTests(OfflineCase):
         with self.assertRaises(PayloadError):
             build_archive_fields({"债务人": "x"}, reason="存续", mmdd="12-21")
 
-    def test_archive_fields_projection_keeps_twelve_columns(self):
+    def test_archive_fields_projection_keeps_eleven_columns(self):
         source = {
             "债务人": "退市离线有限公司",
             "案号": "票交所202610-91510107MA67BHU79A",

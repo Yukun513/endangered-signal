@@ -150,3 +150,11 @@
 - **问题描述**：三点并列。① `_snapshot_after_send` 直接 import `snapshot.writer` 并调用，测试注入的 fake `process_runner` 只覆盖周报主链路，部分 `execute_weekly` 用例真的调用了本机 `lark-cli`。② `.gitlab-ci.yml` 仅以 `-p 'test_offline.py'` / `-p 'test_weekly_local.py'` 运行，`test_orchestrate.py` 与 `test_snapshot.py` 从未进 CI，恰好漏掉编排器与回测；JS 作业设 `allow_failure: true`。③ `ops/consistency_check.py` 的匹配串写在源码内，`git grep` 必然命中自身，且空结果被当作「已清零」。
 - **影响范围**：在配置完整的生产机运行同一套测试会读真实 04 表、甚至写入；本轮修复的编排器与回测缺陷在 CI 中长期绿灯；敏感扫描结论不可作为清理完成证据。
 - **修复与验证**：`_snapshot_after_send` 与 `execute_weekly` 增加 `writer_module` / `snapshot_writer` 注入点；测试侧新增 `OfflineSnapshotWriter` 与模块级 `_install_offline_guard()` 兜底。CI 改为 `-p 'test_*.py'` 并移除 JS `allow_failure`。扫描器改为从 `CONSISTENCY_TOKEN_PATTERNS` 读取、排除自身、未配置时明确输出「未扫描」。实测周报测试发往真实快照通道的 `record-batch-create` 痕迹为 **0**。
+
+### ISS-119 · 03 归档表字段白名单多出 `文书id`，导致每批次 `archive-plan` 必然 SchemaError 停机
+- **发现时间**：2026-12-24（WorkBuddy）
+- **严重度 / 状态**：P1 高 / `resolved`
+- **问题描述**：`query/spool/core.py:ARCHIVE_FIELD_TYPES` 仍保留 12 字段（含 `文书id`），而线上 03 归档表 `tblXlYdQ49SFXhb3` 实际只有 11 字段——`文书id` 列已于 2026-12-23 10:45 之后被人工删除。`validate_archive_schema` 逐字段硬校验存在性，因此每次 `archive-plan` 都在 schema 校验处抛 `SchemaError: archive table is missing required field: 文书id`，归档链路整体阻断。2026-12-21/22/23 三次 `archive-plan` 均正常通过，可定位为该列被删后的必然失败。
+- **影响范围**：批次 `spool-20261224-a385b16a`（01 主表 20 家全部写入并全量逐 rid 回读封存通过、本批 0 家注销/吊销）在无实际归档需求的情况下仍被卡住，`archive-write`/`archive-purge` 全部未执行，编排器停手而非报成功——即每天都会复现的空转停机。
+- **修复与验证**：`ARCHIVE_FIELD_TYPES` 与 `build_archive_fields` 投影同步移除 `文书id`，白名单与投影收敛为 11 字段；`archive_fields_envelope()` 测试样例同步为 11 字段、用例更名 `test_archive_fields_projection_keeps_eleven_columns`；`agent/DATA_DICTIONARY.md` 同步为 11 字段并留变更注记。实测 `validate_archive_schema` 对 11 字段表通过、`ARCHIVE_FIELD_TYPES` 长度为 11；`test_archive_fields_projection_keeps_eleven_columns`、`test_archive_schema_detects_drifted_field`、`test_full_archive_cycle_creates_then_deletes` 均通过。回读比对 `compare_record` 仅遍历预期字段，无残留引用。
+- **遗留**：`query/tests/.tmp` 下历史用例残留目录在沙箱内无法清理（`shutil.rmtree` 被 safe-delete 策略拦截，导致 31 项用例在 tearDown 阶段报错），与本次改动无关，不影响断言结果。
